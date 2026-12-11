@@ -22,7 +22,7 @@ libs: $(wildcard $(LIBS_DIR)/2decomp-fft/src/*.f90)
 	cd $(LIBS_DIR)/hipDecomp && mkdir -p build && cd build && cmake .. -DHIPDECOMP_USE_CUDECOMP_NAMES=1 -DCMAKE_HIP_ARCHITECTURES="$(HIP_GPU_TARGET)" && make -j
 libsclean: $(wildcard $(LIBS_DIR)/2decomp-fft/src/*.f90)
 	$(MAKE) -C $(LIBS_DIR)/2decomp-fft -f $(D2D_MAKEFILE) clean
-	cd $(LIBS_DIR)/hipDecomp/build && make clean; cd .. && rm -rf build
+	$(RM) $(LIBS_DIR)/hipDecomp/build
 else
 libs: $(wildcard $(LIBS_DIR)/2decomp-fft/src/*.f90)
 	$(MAKE) -C $(LIBS_DIR)/2decomp-fft -f $(D2D_MAKEFILE)
@@ -30,7 +30,7 @@ libs: $(wildcard $(LIBS_DIR)/2decomp-fft/src/*.f90)
 	cmake --build $(LIBS_DIR)/cuDecomp/build --parallel
 libsclean: $(wildcard $(LIBS_DIR)/2decomp-fft/src/*.f90)
 	$(MAKE) -C $(LIBS_DIR)/2decomp-fft -f $(D2D_MAKEFILE) clean
-	cd $(LIBS_DIR)/cuDecomp/build && make clean; cd .. && rm -rf build
+	$(RM) $(LIBS_DIR)/cuDecomp/build
 endif
 endif
 else

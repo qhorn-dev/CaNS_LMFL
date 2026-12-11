@@ -119,17 +119,18 @@ clean:
 	$(RM) $(BUILD_DIR)/*.{i,mod,smod,d,o} $(BUILD_DIR) $(EXE) $(DEPS)
 
 allclean:
-	@make libsclean
-	@make clean
+	@$(MAKE) libsclean
+	@$(MAKE) clean
 #
 # Rules for building the external libraries (compile with 'make libs'):
 #
 include $(LIBS_DIR)/external.mk
 
-# Rules to generate config files from defaults, if they are missing
-$(ROOT_DIR)/%.conf: $(CONFIG_DIR)/defaults/%-default.conf
-	@echo "Generating $@ from $<"
-	@cp $< $@
-$(CONFIG_DIR)/%.mk: $(CONFIG_DIR)/defaults/%-default.mk
-	@echo "Generating $@ from $<"
-	@cp $< $@
+# Defaults are order-only prerequisites: they seed missing configuration
+# files, and a newer default must never overwrite a local configuration.
+$(ROOT_DIR)/%.conf: | $(CONFIG_DIR)/defaults/%-default.conf
+	@echo "Generating $@ from $|"
+	@cp "$|" "$@"
+$(CONFIG_DIR)/%.mk: | $(CONFIG_DIR)/defaults/%-default.mk
+	@echo "Generating $@ from $|"
+	@cp "$|" "$@"
