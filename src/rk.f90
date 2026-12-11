@@ -14,15 +14,61 @@ module mod_rk
                        momx_d_xy,momy_d_xy,momz_d_xy, &
                        momx_d_z ,momy_d_z ,momz_d_z, &
                        mom_xyz_ad
-  use mod_param, only: is_impdiff,is_impdiff_1d,is_boussinesq_buoyancy,is_fast_mom_kernels
+  use mpi
+  use mod_common_mpi, only: myid,ierr
+  use mod_param, only: is_impdiff,is_impdiff_1d,is_boussinesq_buoyancy,is_fast_mom_kernels, &
+                       at,datadir,restart,is_fringe,fringe_frac
   use mod_scal , only: scal,cmpt_scalflux,scalar
   use mod_utils, only: bulk_mean
   use mod_types
   implicit none
   public rk,rk_scal,bulk_forcing_wall_shear
+  public save_trip_checkpoint
+  real(rp), allocatable, save :: trip_phi(:), trip_phi_old(:), trip_alpha(:), trip_alpha_old(:)
   contains
+  !---------------- TRIPPING ----------------
+  subroutine read_trip_coeffs(fname,phi,phi_old,alpha,alpha_old)
+    character(len=*), intent(in) :: fname
+    real(rp), intent(inout)      :: phi(:),phi_old(:),alpha(:),alpha_old(:)
+    integer :: iunit, ios, n, i
+    open(newunit=iunit, file=fname, status="old", action="read", iostat=ios)
+    if (ios /= 0) stop "Error opening trip.dat"
+    read(iunit, *) n
+    read(iunit, *) (phi(i),       i = 1, n)
+    read(iunit, *) (phi_old(i),   i = 1, n)
+    read(iunit, *) (alpha(i),     i = 1, n)
+    read(iunit, *) (alpha_old(i), i = 1, n)
+    close(iunit)
+  end subroutine read_trip_coeffs
+
+  subroutine write_trip_coeffs(fname,phi,phi_old,alpha,alpha_old)
+    character(len=*), intent(in) :: fname
+    real(rp), intent(in)          :: phi(:),phi_old(:),alpha(:),alpha_old(:)
+    integer                       :: iunit, ios, n, i
+    n = size(phi)
+    open(newunit=iunit, file=fname, status="replace", action="write", iostat=ios)
+    if (ios /= 0) stop "Error opening trip.dat"
+    write(iunit,*) n
+    write(iunit,*) (phi(i), i=1,n)
+    write(iunit,*) (phi_old(i), i=1,n)
+    write(iunit,*) (alpha(i), i=1,n)
+    write(iunit,*) (alpha_old(i), i=1,n)
+    close(iunit)
+  end subroutine write_trip_coeffs
+  subroutine save_trip_checkpoint(fname)
+    character(len=*), intent(in) :: fname
+    if (myid /= 0) return
+    if (.not.allocated(trip_phi)) then
+      print*, 'ERROR: tripping coefficients are not initialized.'
+      call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+    end if
+    call execute_command_line('rm -f '//trim(fname))
+    call write_trip_coeffs(fname,trip_phi,trip_phi_old,trip_alpha,trip_alpha_old)
+  end subroutine save_trip_checkpoint
+  !-------------- END TRIPPING --------------
   subroutine rk(rkpar,n,nh_v,nh_p,nh_g,dli,dzci,dzfi,grid_vol_ratio_c,grid_vol_ratio_f,dt,visc,p, &
-                is_forced,velf,bforce,gacc,beta,scalars,dudtrko,dvdtrko,dwdtrko,u,v,w,f)
+                is_forced,velf,bforce,gacc,beta,scalars,dudtrko,dvdtrko,dwdtrko,u,v,w,f, &
+                istep,time,lo,ng,Ly,zc)
 #if defined(_OPENACC)
     use mod_common_cudecomp, only: dudtrk_t => work, &
                                    dvdtrk_t => solver_buf_0, &
@@ -49,6 +95,12 @@ module mod_rk
     real(rp), intent(inout), dimension(1:,1:,1:) :: dudtrko,dvdtrko,dwdtrko
     real(rp), intent(inout), dimension(1-nh_v:,1-nh_v:,1-nh_v:) :: u,v,w
     real(rp), intent(out  ), dimension(3)        :: f
+    !---------------- TRIPPING ----------------
+    integer,  intent(in), optional :: istep
+    real(rp), intent(in), optional :: time, Ly
+    integer,  intent(in), optional, dimension(3) :: lo, ng
+    real(rp), intent(in), optional, dimension(1-nh_g:) :: zc
+    !-------------- END TRIPPING --------------
     real(rp), pointer, contiguous, dimension(:,:,:) :: s
 #if !defined(_OPENACC)
     real(rp), target       , allocatable, dimension(:,:,:), save :: dudtrk_t,dvdtrk_t,dwdtrk_t
@@ -59,6 +111,35 @@ module mod_rk
     real(rp) :: factor1,factor2,factor12,forcing_u,forcing_v,forcing_w
     logical  :: is_buoyancy
     integer  :: i,j,k
+    !---------------- TRIPPING ----------------
+    real(rp), parameter :: trip_delta0 = 1._RP
+    real(rp), parameter :: trip_x0 = 5._RP
+    real(rp), parameter :: trip_z0 = 0.175_rp*trip_delta0
+    real(rp), parameter :: trip_lx = 1.4_rp * trip_delta0
+    real(rp), parameter :: trip_lz = 0.35_rp * trip_delta0
+    real(rp), parameter :: trip_pi = 3.141592_rp
+    real(rp), parameter :: trip_ys = 0.6_rp*trip_delta0
+    real(rp), parameter :: trip_ts = 1.4_rp*trip_delta0
+    real(rp), allocatable, save :: trip_hi(:), trip_hip1(:)
+    real(rp), allocatable, save :: trip_exp_factor(:,:)
+    integer,  save :: trip_iL = 0, trip_iR = -1, trip_zmin = 1, trip_zmax = 0
+    integer,  save :: trip_icurrent = 0
+    logical,  save :: trip_is_init = .false.
+    logical,  save :: trip_restart_loaded = .false.
+    !-------------- END TRIPPING --------------
+    !---------------- FRINGE ----------------
+    !real(rp), parameter :: fringe_xs_frac =
+    real(rp), parameter :: fringe_beta = 2._RP
+    real(rp), allocatable, save :: fringe_lambda(:)
+    real(rp), allocatable, save :: fringe_u_tilde(:,:), fringe_u_tilde_tmp(:,:)
+    integer,  save :: fringe_iL = 0, fringe_iR = -1, fringe_i_fringe = -1
+    logical,  save :: fringe_is_init = .false.
+    integer, save :: fringe_comm = MPI_COMM_NULL
+    real(rp) :: inv_ny
+
+    inv_ny = 0._rp
+    if(is_fringe) inv_ny = 1._rp / real(ng(2),rp)
+    !-------------- END FRINGE --------------
     !
     factor1 = rkpar(1)*dt
     factor2 = rkpar(2)*dt
@@ -153,6 +234,219 @@ module mod_rk
       call momz_a(n(1),n(2),n(3),nh_v,nh_g,dli(1),dli(2),dzci,dzfi,u,v,w,dwdtrk)
     end if
     !
+    !---------------- TRIPPING ----------------
+    if(present(istep).and.present(time).and.present(lo).and.present(ng).and.present(Ly).and.present(zc)) then
+      if(at /= 0._rp) then
+        block
+          integer :: Nf, iL_trip, iR_trip, imin, imax, itrip, rfn, zmin, zmax
+          logical :: is_trip, need_realloc, trip_coeffs_changed
+          real(rp) :: Af, gj, pt, b, xcoord, ycoord, zcoord
+          Nf = int(Ly/trip_ys)
+          if(.not.trip_is_init) then
+            allocate(trip_phi(Nf), trip_phi_old(Nf), trip_alpha(Nf), trip_alpha_old(Nf))
+            allocate(trip_hi(n(2)), trip_hip1(n(2)))
+            trip_hi = 0._RP; trip_hip1 = 0._RP; trip_icurrent = 0
+            trip_phi = 0._RP; trip_alpha = 0._RP
+            trip_phi_old = 0._RP; trip_alpha_old = 0._RP
+            trip_restart_loaded = .false.
+            trip_is_init = .true.
+          else if(size(trip_phi) /= Nf .or. size(trip_hi) /= n(2)) then
+            deallocate(trip_phi, trip_phi_old, trip_alpha, trip_alpha_old, trip_hi, trip_hip1)
+            trip_is_init = .false.
+            allocate(trip_phi(Nf), trip_phi_old(Nf), trip_alpha(Nf), trip_alpha_old(Nf))
+            allocate(trip_hi(n(2)), trip_hip1(n(2)))
+            trip_hi = 0._RP; trip_hip1 = 0._RP; trip_icurrent = 0
+            trip_phi = 0._RP; trip_alpha = 0._RP
+            trip_phi_old = 0._RP; trip_alpha_old = 0._RP
+            trip_restart_loaded = .false.
+            trip_is_init = .true.
+          end if
+          imin    = max(1, int((trip_x0-2._rp*trip_lx)*dli(1)))
+          imax    = min(ng(1), int((trip_x0+2._rp*trip_lx)*dli(1)))
+          iL_trip = max(1,  imin - (lo(1)-1))
+          iR_trip = min(n(1), imax - (lo(1)-1))
+          zmin = -1
+          zmax = -1
+          do k = 1, n(3)
+            if (zmin < 0 .and. zc(k) >= trip_z0 - trip_lz) zmin = k
+            if (zc(k) <= trip_z0 + trip_lz)                zmax = k
+          end do
+          if (zmin < 0 .or. zmax < 0 .or. zmin > zmax) then
+            zmin = 1
+            zmax = 0
+          end if
+          is_trip = (iL_trip <= iR_trip) .and. (zmin <= zmax)
+          Af      = at*(0.25_RP/trip_ts)
+          itrip = int(time/trip_ts)
+          pt    = time/trip_ts - real(itrip, rp)
+          b     = 3.0_rp*pt**2 - 2.0_rp*pt**3
+          trip_coeffs_changed = .false.
+          if (restart .and. .not.trip_restart_loaded) then
+            if (myid == 0) then
+              call read_trip_coeffs(trim(datadir)//'trip_save.dat', trip_phi, trip_phi_old, trip_alpha, trip_alpha_old)
+            end if
+            call MPI_Bcast(trip_phi      , Nf, MPI_REAL_RP, 0, MPI_COMM_WORLD, ierr)
+            call MPI_Bcast(trip_phi_old  , Nf, MPI_REAL_RP, 0, MPI_COMM_WORLD, ierr)
+            call MPI_Bcast(trip_alpha    , Nf, MPI_REAL_RP, 0, MPI_COMM_WORLD, ierr)
+            call MPI_Bcast(trip_alpha_old, Nf, MPI_REAL_RP, 0, MPI_COMM_WORLD, ierr)
+            trip_hi = 0._RP
+            trip_hip1 = 0._RP
+            do rfn = 1, Nf
+              do j = 1, n(2)
+                ycoord = real(j+lo(2)-1, rp) / dli(2)
+                trip_hip1(j) = trip_hip1(j) + trip_alpha     (rfn)*cos(2._RP*trip_pi*real(rfn,rp)*ycoord/Ly + trip_phi     (rfn))
+                trip_hi  (j) = trip_hi  (j) + trip_alpha_old(rfn)*cos(2._RP*trip_pi*real(rfn,rp)*ycoord/Ly + trip_phi_old (rfn))
+              end do
+            end do
+            trip_hip1 = trip_hip1/sqrt(real(Nf,rp))
+            trip_hi   = trip_hi  /sqrt(real(Nf,rp))
+            trip_icurrent = itrip
+            trip_restart_loaded = .true.
+            trip_coeffs_changed = .true.
+          end if
+          if (itrip > trip_icurrent) then
+            trip_icurrent = itrip
+            trip_hi  = trip_hip1
+            trip_phi_old = trip_phi
+            trip_alpha_old = trip_alpha
+            trip_hip1 = 0._RP
+            if (myid == 0) then
+              do rfn = 1, Nf
+                call random_number(trip_phi(rfn));   trip_phi(rfn)   = 2._RP*trip_pi*trip_phi(rfn)
+                call random_number(trip_alpha(rfn))
+              end do
+            end if
+            call MPI_Bcast(trip_phi  , Nf, MPI_REAL_RP, 0, MPI_COMM_WORLD, ierr)
+            call MPI_Bcast(trip_alpha, Nf, MPI_REAL_RP, 0, MPI_COMM_WORLD, ierr)
+            do rfn = 1, Nf
+              do j = 1, n(2)
+                ycoord = real(j+lo(2)-1, rp) / dli(2)
+                trip_hip1(j) = trip_hip1(j) + trip_alpha(rfn)*cos(2._RP*trip_pi*real(rfn,rp)*ycoord/Ly + trip_phi(rfn))
+              end do
+            end do
+            if (myid == 0) then
+              call write_trip_coeffs(trim(datadir)//'trip.dat', trip_phi, trip_phi_old, trip_alpha, trip_alpha_old)
+            end if
+            trip_hip1 = trip_hip1 / sqrt(real(Nf, rp))
+            trip_coeffs_changed = .true.
+          end if
+          if(is_trip) then
+            need_realloc = .not.allocated(trip_exp_factor)
+            need_realloc = need_realloc .or. (trip_iL /= iL_trip) .or. (trip_iR /= iR_trip) &
+              .or. (trip_zmin /= zmin) .or. (trip_zmax /= zmax)
+            if(need_realloc) then
+              if(allocated(trip_exp_factor)) deallocate(trip_exp_factor)
+              allocate(trip_exp_factor(iL_trip:iR_trip, zmin:zmax))
+              do k = zmin, zmax
+                zcoord = zc(k)
+                do i = iL_trip, iR_trip
+                  xcoord = real(i+lo(1)-1, rp) / dli(1)
+                  trip_exp_factor(i,k) = exp( -((xcoord-trip_x0)/trip_lx)**2 - ((zcoord-trip_z0)/trip_lz)**2 )
+                end do
+              end do
+              !$acc enter data copyin(trip_exp_factor(iL_trip:iR_trip, zmin:zmax))
+              trip_iL = iL_trip; trip_iR = iR_trip; trip_zmin = zmin; trip_zmax = zmax
+              !$acc enter data copyin(trip_hi, trip_hip1)
+            end if
+            if (trip_coeffs_changed) then
+              !$acc update device(trip_hi, trip_hip1)
+            end if
+            !$acc parallel loop gang collapse(2) default(present) private(gj) async(1)
+            do k = zmin, zmax
+              do j = 1, n(2)
+                gj = Af*((1._rp - b)*trip_hi(j) + b*trip_hip1(j))
+                !$acc loop vector
+                do i = iL_trip, iR_trip
+                  dwdtrk(i,j,k) = dwdtrk(i,j,k) + gj * trip_exp_factor(i,k)
+                end do
+              end do
+            end do
+          end if
+        end block
+      end if
+    end if
+    !-------------- END TRIPPING --------------
+
+    !---------------- FRINGE ----------------
+    if(present(istep).and.present(lo).and.present(ng)) then
+      if(is_fringe) then
+        block
+          integer :: i_fringe, iL_fringe, iR_fringe
+          logical :: is_fringe_local
+          real(rp) :: xi, s_
+          logical :: initialize_fringe
+          ! Each group owns identical X/Z extents and partitions the Y direction.
+          if (fringe_comm == MPI_COMM_NULL) then
+            call MPI_COMM_SPLIT(MPI_COMM_WORLD,(lo(1)-1)+ng(1)*(lo(3)-1),lo(2),fringe_comm,ierr)
+          end if
+          i_fringe  = max(1, int(fringe_frac*ng(1)))
+          iL_fringe = max(1, i_fringe - (lo(1)-1))
+          iR_fringe = n(1)
+          is_fringe_local = (lo(1)+n(1)-1 >= i_fringe) .and. (iL_fringe <= iR_fringe)
+          if (is_fringe_local) then
+            initialize_fringe = .not.fringe_is_init .or. fringe_iL /= iL_fringe .or. &
+                                fringe_iR /= iR_fringe .or. fringe_i_fringe /= i_fringe
+            if(initialize_fringe) then
+              if(allocated(fringe_u_tilde)) then
+                !$acc exit data delete(fringe_u_tilde,fringe_u_tilde_tmp,fringe_lambda)
+                deallocate(fringe_u_tilde, fringe_u_tilde_tmp, fringe_lambda)
+              end if
+              allocate(fringe_u_tilde(iL_fringe:iR_fringe, n(3)))
+              allocate(fringe_u_tilde_tmp(iL_fringe:iR_fringe, n(3)))
+              allocate(fringe_lambda(iL_fringe:iR_fringe))
+              !$acc enter data create(fringe_u_tilde, fringe_u_tilde_tmp)
+              do i = iL_fringe, iR_fringe
+                xi = real((i+lo(1)-1) - i_fringe, rp) / real(max(1, ng(1) - i_fringe), rp) - 1._RP
+                fringe_lambda(i) = 0.5_rp * (1._rp + tanh(fringe_beta*xi))
+              end do
+              !$acc enter data copyin(fringe_lambda)
+              fringe_iL = iL_fringe; fringe_iR = iR_fringe; fringe_i_fringe = i_fringe
+              fringe_is_init = .true.
+            end if
+            if (initialize_fringe .or. mod(istep,100) == 0) then
+                    !$acc parallel loop gang collapse(2) default(present) present(u,fringe_u_tilde_tmp) firstprivate(inv_ny) private(j,s_)
+              do k = 1, n(3)
+                do i = iL_fringe, iR_fringe
+                  s_ = 0._rp
+                  !$acc loop reduction(+:s_)
+                  do j = 1, n(2)
+                    s_ = s_ + u(i,j,k)
+                  end do
+                  fringe_u_tilde_tmp(i,k) = s_ * inv_ny
+                end do
+              end do
+              !$acc end parallel loop
+              !$acc update self(fringe_u_tilde_tmp)
+              call MPI_ALLREDUCE(MPI_IN_PLACE,fringe_u_tilde_tmp,size(fringe_u_tilde_tmp), &
+                                 MPI_REAL_RP,MPI_SUM,fringe_comm,ierr)
+              !$acc update device(fringe_u_tilde_tmp)
+              !$acc parallel loop gang collapse(2) default(present) present(fringe_u_tilde,fringe_u_tilde_tmp)
+              do k = 1, n(3)
+                do i = iL_fringe, iR_fringe
+                  if (initialize_fringe) then
+                    fringe_u_tilde(i,k) = fringe_u_tilde_tmp(i,k)
+                  else
+                    fringe_u_tilde(i,k) = 0.9_rp*fringe_u_tilde(i,k) + 0.1_rp*fringe_u_tilde_tmp(i,k)
+                  end if
+                end do
+              end do
+              !$acc end parallel loop
+            end if
+            !$acc parallel loop collapse(3) default(present) async(1)
+            !$OMP PARALLEL DO COLLAPSE(3) DEFAULT(shared)
+            do k = 1, n(3)
+              do j = 1, n(2)
+                do i = iL_fringe, iR_fringe
+                  dudtrk(i,j,k) = dudtrk(i,j,k) + fringe_lambda(i) * (fringe_u_tilde(i,k) - u(i,j,k))
+                end do
+              end do
+            end do
+          end if
+        end block
+      end if
+    end if
+    !-------------- END FRINGE --------------
+
 #if !defined(_LOOP_UNSWITCHING)
     !$acc parallel loop collapse(3) default(present) async(1)
     !$OMP PARALLEL DO   COLLAPSE(3) DEFAULT(shared)

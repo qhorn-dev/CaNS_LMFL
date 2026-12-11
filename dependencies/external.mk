@@ -3,6 +3,8 @@
 #
 D2D_MAKEFILE := ../configs/2decomp-fft/Makefile
 DIEZ_MAKEFILE := ../configs/diezDecomp/Makefile
+CUDECOMP_CMAKE_FLAGS ?=
+
 
 ifeq ($(strip $(GPU)),1)
 ifeq ($(strip $(USE_DIEZDECOMP)),1)
@@ -24,7 +26,8 @@ libsclean: $(wildcard $(LIBS_DIR)/2decomp-fft/src/*.f90)
 else
 libs: $(wildcard $(LIBS_DIR)/2decomp-fft/src/*.f90)
 	$(MAKE) -C $(LIBS_DIR)/2decomp-fft -f $(D2D_MAKEFILE)
-	cd $(LIBS_DIR)/cuDecomp && mkdir -p build && cd build && cmake .. && make -j
+	cmake -S $(LIBS_DIR)/cuDecomp -B $(LIBS_DIR)/cuDecomp/build $(CUDECOMP_CMAKE_FLAGS)
+	cmake --build $(LIBS_DIR)/cuDecomp/build --parallel
 libsclean: $(wildcard $(LIBS_DIR)/2decomp-fft/src/*.f90)
 	$(MAKE) -C $(LIBS_DIR)/2decomp-fft -f $(D2D_MAKEFILE) clean
 	cd $(LIBS_DIR)/cuDecomp/build && make clean; cd .. && rm -rf build

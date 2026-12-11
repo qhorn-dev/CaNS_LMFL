@@ -18,6 +18,7 @@ SHELL=/bin/bash
 # Project name
 NAME ?= cans
 BUILD_CONFIG_FILE ?= build.conf
+export BUILD_CONFIG_FILE
 
 TARGET := $(NAME)
 INPUT_FILE := input.nml
@@ -42,6 +43,7 @@ EXE := $(EXE_DIR)/$(TARGET)
 
 # Configuration settings
 FC := mpifort
+CC = cc
 FFLAGS :=
 AR := ar rcs
 LD := $(FC)
@@ -54,6 +56,7 @@ include $(ROOT_DIR)/$(BUILD_CONFIG_FILE)
 include $(CONFIG_DIR)/compilers.mk
 include $(CONFIG_DIR)/flags.mk
 include $(CONFIG_DIR)/libs.mk
+include $(SRCS_DIR)/netcdf.mk
 
 # List of all source files
 SRCS_INC := $(wildcard $(SRCS_DIR)/*-inc.f90 $(SRCS_DIR)/*.h90)
@@ -69,6 +72,7 @@ $(foreach src, $(SRCS), $(eval $(src) := $(obj)))
 
 # Create lists of the build artefacts in this project
 OBJS := $(patsubst $(SRCS_DIR)/%, $(BUILD_DIR)/%.o, $(SRCS))
+INLET_ASYNC_OBJ := $(BUILD_DIR)/inlet_async.c.o
 LIB := $(patsubst %, lib%.a, $(NAME))
 DEPS := $(BUILD_DIR)/.depend.mk
 
@@ -76,7 +80,7 @@ DEPS := $(BUILD_DIR)/.depend.mk
 .PHONY: all clean allclean libs libsclean run
 all: $(EXE)
 
-$(EXE): $(OBJS)
+$(EXE): $(OBJS) $(INLET_ASYNC_OBJ)
 	$(FC) $(FFLAGS) $^ $(LIBS) $(INCS) -o $(EXE)
 	@mkdir -p $(RUN_DIR)/data
 	@cp $(EXE) $(RUN_DIR)
@@ -89,8 +93,16 @@ run: $(EXE)
 $(OBJS): $(BUILD_DIR)/%.o: $(SRCS_DIR)/%
 	$(FC) $(FFLAGS) $(CPP) $(DEFINES) $(INCS) $(FFLAGS_MOD_DIR)$(BUILD_DIR) -c -o $@ $<
 
+$(INLET_ASYNC_OBJ): $(SRCS_DIR)/inlet_async.c | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -pthread -c -o $@ $<
+
+$(BUILD_DIR):
+	@mkdir -p $@
+
+$(OBJS): | $(BUILD_DIR)
+
 # Process the Fortran source for module dependencies
-$(DEPS):
+$(DEPS): $(SRCS) $(SRCS_INC) $(GD)
 	@mkdir -p $(BUILD_DIR)
 	@echo '# This file contains the module dependencies' > $(DEPS)
 	@$(foreach file, $(SRCS), $(GD) $(file) >> $(DEPS))

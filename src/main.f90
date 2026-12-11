@@ -25,27 +25,33 @@
 ! CaNS -- Canonical Navier-Stokes Solver
 !-------------------------------------------------------------------------------------
 program cans
-  use, intrinsic :: iso_fortran_env, only: compiler_version,compiler_options
+  use, intrinsic :: iso_fortran_env, only: compiler_version,compiler_options,real32
   use, intrinsic :: iso_c_binding  , only: C_PTR
   use, intrinsic :: ieee_arithmetic, only: is_nan => ieee_is_nan
   use mpi
   use decomp_2d
-  use mod_bound          , only: boundp,bounduvw,updt_rhs_b
+  use mod_bound          , only: boundp,bounduvw,updt_rhs_b,init_advective_outflow
   use mod_chkdiv         , only: chkdiv
   use mod_chkdt          , only: chkdt
   use mod_common_mpi     , only: myid,ierr,dinfo_dtdma
   use mod_correc         , only: correc
   use mod_fft            , only: fftini,fftend
   use mod_fillps         , only: fillps
-  use mod_initflow       , only: initflow,initscal
+  use mod_initflow       , only: initflow,initscal,inflow_register_initflow
   use mod_initgrid       , only: initgrid,save_grid
   use mod_initmpi        , only: initmpi
   use mod_initsolver     , only: initsolver
-  use mod_load           , only: load_one
+  use mod_load           , only: load_one,load_all
   use mod_mom            , only: cmpt_wallshear
-  use mod_rk             , only: rk,rk_scal,bulk_forcing_wall_shear
+  use mod_rk             , only: rk,rk_scal,bulk_forcing_wall_shear,save_trip_checkpoint
+  use mod_ibm            , only: ibm_init,ibm_apply,ibm_diagnostics,ibm_finalize
+  use mod_param          , only: is_ibm,ibm_origin
+  use mod_inlet_record, only: record_init,record_step,record_finalize
+  use mod_inlet_replay, only: replay_init,replay_prepare,replay_prefetch,replay_finalize, &
+                             replay_stage_times,replay_initial_planes,replay_helmholtz_rhs
   use mod_output         , only: is_output_due, &
-                                 out0d,gen_alias,out1d,out1d_chan,out2d,out3d,write_log_output,write_visu_2d,write_visu_3d
+                                 out0d,gen_alias,out1d,out1d_chan,out2d,out3d,write_log_output, &
+                                 write_visu_2d,write_visu_3d,write_visu_3d_crop
   use mod_param          , only: ng,l,dl,dli, &
                                  gtype,gr, &
                                  cfl,dtmax,dt_f, &
@@ -62,14 +68,18 @@ program cans
                                  dims, &
                                  nb,is_bound, &
                                  rkcoeff,small, &
-                                 datadir,io_ext, &
+                                 datadir,io_ext,is_full_output, &
                                  read_input, &
                                  is_debug,is_debug_poisson, &
                                  is_timing, &
                                  is_impdiff,is_impdiff_1d, &
                                  is_poisson_dtdma, &
                                  is_mask_divergence_check, &
-                                 nh_v,nh_p,nh_s,nh_g
+                                 nh_v,nh_p,nh_s,nh_g,at, &
+                                 is_inlet_record,is_inlet_replay, &
+                                 inlet_directory,inlet_buffer_planes,inlet_readers,inlet_time_offset, &
+                                 inlet_variables,inlet_time_variable,inlet_y_dimension,inlet_z_dimension, &
+                                 iout3dcrop,imin,imax,jmin,jmax,kmin,kmax
   use mod_sanity         , only: test_sanity_input,test_sanity_solver
   use mod_scal           , only: scalar,initialize_scalars,bulk_forcing_s
   use mod_solve_helmholtz, only: solve_helmholtz,rhs_bound
@@ -78,6 +88,7 @@ program cans
 #else
   use mod_solver_gpu     , only: solver => solver_gpu
   use mod_workspaces     , only: init_wspace_arrays,set_cufft_wspace,cudecomp_finalize
+  use mod_fft            , only: wsize_fft,wsize_tmp
   use mod_common_cudecomp, only: istream_acc_queue_1,ap_z_dtdma
 #endif
   use mod_updatep        , only: updatep
@@ -86,6 +97,7 @@ program cans
 #if defined(_OPENACC)
   use mod_utils          , only: device_memory_footprint
 #endif
+  use mod_profile
   use mod_types
   use omp_lib
   implicit none
@@ -94,6 +106,7 @@ program cans
   real(rp), allocatable, dimension(:,:,:) :: dudtrko,dvdtrko,dwdtrko
   real(rp), dimension(0:1,3,3) :: tau,tauo
   real(rp), dimension(3) :: f
+  real(rp) :: ibm_solid_max,ibm_residual_max
 #if !defined(_OPENACC) || defined(_USE_HIP)
   type(C_PTR), dimension(2,2) :: arrplanp
 #else
@@ -118,7 +131,13 @@ program cans
   type(rhs_bound) :: rhsbu,rhsbv,rhsbw
   !
   real(rp) :: dt,dti,dt_cfl,time,time_start,dtrk,dtrki,divtot,divmax
-  integer :: irk,istep,iunit
+  integer :: irk,istep,iunit,mpi_thread_level
+  logical :: has_separate_checkpoint
+  !---------------- INLET_PLAN ----------------
+  real(real32), allocatable :: u2d_initial(:,:),v2d_initial(:,:),w2d_initial(:,:)
+  real(dp) :: inlet_stage_times(0:3)
+  !-------------- END INLET_PLAN --------------
+  character(len=1) :: cbc_u(0:1,3),cbc_v(0:1,3),cbc_w(0:1,3)
   real(rp), allocatable, dimension(:) :: dzc  ,dzf  ,zc  ,zf  ,dzci  ,dzfi, &
                                          dzc_g,dzf_g,zc_g,zf_g,dzci_g,dzfi_g, &
                                          xc_g,xf_g,yc_g,yf_g, &
@@ -143,9 +162,9 @@ program cans
   character(len=7  ) :: fldnum
   character(len=3  ) :: scalnum
   character(len=4  ) :: chkptnum
-  character(len=100) :: filename
+  character(len=100) :: filename,trip_filename
   character(len=256) :: fname_save
-  logical :: is_save_tmp
+  logical :: is_save_tmp,has_grouped_checkpoint
   integer :: istat
   type :: arr_ptr
     real(rp), pointer, contiguous , dimension(:,:,:) :: arr
@@ -153,15 +172,33 @@ program cans
   type(arr_ptr)    , allocatable, dimension(:) ::   io_vars
   integer          , allocatable, dimension(:,:) ::    nh_io
   character(len=10), allocatable, dimension(:) :: c_io_vars
-  integer :: k,kk
+  integer :: k,kk,j
+#if defined(_OPENACC)
+  integer(i8) :: wsize_fft_poisson,wsize_tmp_poisson
+#endif
   logical :: is_done,kill
   !
-  call MPI_INIT(ierr)
+  call MPI_INIT_THREAD(MPI_THREAD_FUNNELED,mpi_thread_level,ierr)
+  if(mpi_thread_level < MPI_THREAD_FUNNELED) call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+  call init_types_mpi(ierr)
   call MPI_COMM_RANK(MPI_COMM_WORLD,myid,ierr)
   !
   ! read parameter file
   !
   call read_input(myid)
+  if(is_ibm) then
+    if(nscal/=0.or.any(is_forced).or.is_bulk_forcing_wall_shear) then
+      if(myid==0) print*, 'ERROR IBM: prototype supports nscal=0 and prescribed inlet/body force only.'
+      call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+    end if
+    if(ibm_origin(3)<=0._rp) then
+      if(any(cbcvel(0,3,:)/='D').or.any(abs(bcvel(0,3,:))>0._rp)) then
+        if(myid==0) print*, 'ERROR IBM: a box resting at z=0 requires a stationary no-slip lower Z wall.'
+        call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+      end if
+    end if
+  end if
+  call profile_init()
   !
   ! initialize MPI/OpenMP
   !
@@ -312,12 +349,24 @@ program cans
     !$acc enter data create(ap_d,cp_d) async
   end if
   !$acc wait
+#if defined(_OPENACC)
+  ! Keep the workspace needs of the persistent Poisson plans. The temporary
+  ! Helmholtz plans below are destroyed when diffusion is implicit only in Z.
+  wsize_fft_poisson = wsize_fft
+  wsize_tmp_poisson = wsize_tmp
+#endif
   if(is_impdiff) then
-    call initsolver(ng,nh_g,n_x_fft,n_y_fft,lo_z,hi_z,dli,dzci_g,dzfi_g,cbcvel(:,:,1),bcvel(:,:,1), &
+    cbc_u = cbcvel(:,:,1); cbc_v = cbcvel(:,:,2); cbc_w = cbcvel(:,:,3)
+    if(cbc_u(0,1)=='I') then
+      cbc_v(0,1)='D'; cbc_w(0,1)='D'
+    end if
+    if(cbc_u(0,1)=='I'.or.cbc_u(0,1)=='B') cbc_u(0,1)='D'
+    if(cbc_u(1,1)=='A') cbc_u(1,1)='N'
+    call initsolver(ng,nh_g,n_x_fft,n_y_fft,lo_z,hi_z,dli,dzci_g,dzfi_g,cbc_u,bcvel(:,:,1), &
                     lambdaxyu,['f','c','c'],au,bu,cu,arrplanu,normfftu,rhsbu%x,rhsbu%y,rhsbu%z)
-    call initsolver(ng,nh_g,n_x_fft,n_y_fft,lo_z,hi_z,dli,dzci_g,dzfi_g,cbcvel(:,:,2),bcvel(:,:,2), &
+    call initsolver(ng,nh_g,n_x_fft,n_y_fft,lo_z,hi_z,dli,dzci_g,dzfi_g,cbc_v,bcvel(:,:,2), &
                     lambdaxyv,['c','f','c'],av,bv,cv,arrplanv,normfftv,rhsbv%x,rhsbv%y,rhsbv%z)
-    call initsolver(ng,nh_g,n_x_fft,n_y_fft,lo_z,hi_z,dli,dzci_g,dzfi_g,cbcvel(:,:,3),bcvel(:,:,3), &
+    call initsolver(ng,nh_g,n_x_fft,n_y_fft,lo_z,hi_z,dli,dzci_g,dzfi_g,cbc_w,bcvel(:,:,3), &
                     lambdaxyw,['c','c','f'],aw,bw,cw,arrplanw,normfftw,rhsbw%x,rhsbw%y,rhsbw%z)
     do iscal=1,nscal
       s => scalars(iscal)
@@ -337,6 +386,12 @@ program cans
         deallocate(s%lambdaxy)
         call fftend(s%arrplan)
       end do
+#if defined(_OPENACC)
+      ! fftend releases plans but does not lower the global workspace maxima.
+      ! Discard the requirements of the unused X/Y Helmholtz transforms.
+      wsize_fft = wsize_fft_poisson
+      wsize_tmp = wsize_tmp_poisson
+#endif
     end if
     !$acc enter data copyin(lambdaxyu,au,bu,cu,lambdaxyv,av,bv,cv,lambdaxyw,aw,bw,cw) async
     !$acc enter data copyin(rhsbu,rhsbu%x,rhsbu%y,rhsbu%z) async
@@ -392,9 +447,57 @@ program cans
   do iscal=1,nscal
     scalars(iscal)%val(:,:,:) = 0.
   end do
+  istep = 0
+  time = 0.
+  if(restart) then
+    inquire(file=trim(datadir)//'fld'//trim(io_ext),exist=has_grouped_checkpoint)
+    inquire(file=trim(datadir)//'fld_u'//trim(io_ext),exist=has_separate_checkpoint)
+    if(has_separate_checkpoint.and..not.has_grouped_checkpoint) then
+    do is=1,4+nscal
+      call load_one('r',trim(datadir)//'fld_'//trim(c_io_vars(is))//trim(io_ext), &
+                    MPI_COMM_WORLD,ng,nh_io(:,is),nh_g,lo,hi,io_vars(is)%arr,trim(c_io_vars(is)),time,istep, &
+                    is_check_time=is > 1)
+    end do
+    else
+      call load_all('r',trim(datadir)//'fld'//trim(io_ext),MPI_COMM_WORLD,ng,nh_v,nh_p,nh_s,nh_g, &
+                    lo,hi,nscal,u,v,w,p,scalars,time,istep)
+    end if
+    if(myid == 0) print*, '*** Checkpoint loaded at time = ', time, 'time step = ', istep, '. ***'
+    if(is_overwrite_save.and.nsaves_max > 0) then
+      if(myid == 0) then
+        if(has_grouped_checkpoint) then
+          istat = read_link(trim(datadir)//'fld'//trim(io_ext),fname_save)
+        else
+          istat = read_link(trim(datadir)//'fld_'//trim(c_io_vars(1))//trim(io_ext),fname_save)
+        end if
+        if(istat == 0) read(fname_save(5:8),'(i4)',iostat=istat) savecounter
+        if(istat /= 0) savecounter = 0
+      end if
+      call MPI_BCAST(savecounter,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
+    end if
+  end if
+  if(is_inlet_record) call record_init(lo,hi,istep)
+  if(cbcvel(0,1,1)=='I'.and..not.is_inlet_replay) then
+    if(myid==0) print*, 'ERROR: velocity BC I requires inlet replay.'
+    call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+  end if
+  if(is_inlet_replay.or.(.not.restart.and.trim(inivel)=='inl')) then
+    if(is_inlet_replay.and.cbcvel(0,1,1)/='I') then
+      if(myid==0) print*, 'ERROR: inlet replay requires X-min normal velocity BC I.'
+      call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+    end if
+    call replay_init(trim(inlet_directory),inlet_buffer_planes,inlet_readers,inlet_time_offset, &
+                     ng,lo,n,lo(1)==1,inlet_variables,inlet_time_variable,inlet_y_dimension,inlet_z_dimension)
+    call replay_prepare(real(time,dp))
+    if(.not.restart.and.trim(inivel)=='inl') then
+      allocate(u2d_initial(n(2),n(3)),v2d_initial(n(2),n(3)),w2d_initial(n(2),n(3)))
+      call replay_initial_planes(ng,lo,n,u2d_initial,v2d_initial,w2d_initial)
+      call inflow_register_initflow(u2d_initial,v2d_initial,w2d_initial)
+      deallocate(u2d_initial,v2d_initial,w2d_initial)
+    end if
+    if(.not.is_inlet_replay) call replay_finalize()
+  end if
   if(.not.restart) then
-    istep = 0
-    time = 0.
     call initflow(inivel,cbcvel,bcvel,ng,lo,nh_v,nh_p,nh_g,l,dl,zc,zf,dzc,dzf,visc, &
                   is_forced,velf,bforce,is_wallturb,u,v,w,p)
     do iscal=1,nscal
@@ -402,24 +505,12 @@ program cans
       call initscal(s%ini,s%bc,ng,lo,nh_s,nh_g,l,dl,zc,dzf,s%alpha,s%is_forced,s%scalf,s%val)
     end do
     if(myid == 0) print*, '*** Initial condition successfully set ***'
-  else
-    do is=1,4+nscal
-      call load_one('r',trim(datadir)//'fld_'//trim(c_io_vars(is))//trim(io_ext), &
-                    MPI_COMM_WORLD,ng,nh_io(:,is),nh_g,lo,hi,io_vars(is)%arr,trim(c_io_vars(is)),time,istep, &
-                    is_check_time=is > 1)
-    end do
-    if(myid == 0) print*, '*** Checkpoint loaded at time = ', time, 'time step = ', istep, '. ***'
-    if(is_overwrite_save.and.nsaves_max > 0) then
-      if(myid == 0) then
-        istat = read_link(trim(datadir)//'fld_'//trim(c_io_vars(1))//trim(io_ext),fname_save)
-        if(istat == 0) read(fname_save(5:8),'(i4)',iostat=istat) savecounter
-        if(istat /= 0) savecounter = 0
-      end if
-      call MPI_BCAST(savecounter,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
-    end if
   end if
+  call ibm_init(MPI_COMM_WORLD,ng,lo,hi,l,xc_g,xf_g,yc_g,yf_g,zc_g,zf_g)
   !$acc enter data copyin(u,v,w,p,pp,dudtrko,dvdtrko,dwdtrko)
-  call bounduvw(cbcvel,n,nh_v,nh_g,bcvel,nb,is_bound,dl,dzc,dzf,u,v,w,restart)
+  if(cbcvel(1,1,1)=='A') call init_advective_outflow(ng(3))
+  call bounduvw(cbcvel,n,nh_v,nh_g,bcvel,nb,is_bound,dl,dzc,dzf,u,v,w,restart, &
+                istep=istep,rkpar=rkcoeff(:,1),dt=0._rp,visc=visc,lo=lo,ng=ng,zc=zc)
   call boundp(cbcpre,n,nh_p,nh_g,bcpre,nb,is_bound,dl,dzc,p,1)
   do iscal=1,nscal
     s => scalars(iscal)
@@ -463,7 +554,9 @@ program cans
       !$acc wait(1)
       dt12 = MPI_WTIME()
     end if
+    call profile_begin_step()
     istep = istep + 1
+    if(is_inlet_replay) call replay_stage_times(time,dt,rkcoeff,inlet_stage_times)
     time_start = time
     time = time + dt
     if(myid == 0) print*, 'Time step #', istep, 'Time = ', time
@@ -472,6 +565,7 @@ program cans
     do irk=1,3
       dtrk = sum(rkcoeff(:,irk))*dt
       dtrki = dtrk**(-1)
+      call profile_start(prof_scalars)
       do iscal=1,nscal
         s => scalars(iscal)
         call rk_scal(rkcoeff(:,irk),n,nh_v,nh_s,nh_g,dli,l,dzci,dzfi,grid_vol_ratio_f,s%alpha,dt,is_bound,u,v,w, &
@@ -484,39 +578,67 @@ program cans
         end if
         call boundp(s%cbc,n,nh_s,nh_g,s%bc,nb,is_bound,dl,dzc,s%val)
       end do
+      call profile_stop(prof_scalars)
+      call profile_start(prof_momentum)
       if(is_bulk_forcing_wall_shear) then
         tauo(:,:,:) = tau(:,:,:)
         call cmpt_wallshear(n,nh_v,nh_g,is_forced,is_bound,l,dli,dzci,dzfi,visc,u,v,w,tau(:,:,1),tau(:,:,2),tau(:,:,3))
       end if
       call rk(rkcoeff(:,irk),n,nh_v,nh_p,nh_g,dli,dzci,dzfi,grid_vol_ratio_c,grid_vol_ratio_f,dt,visc,p, &
-              is_forced_rk,velf,bforce,gacc,beta,scalars,dudtrko,dvdtrko,dwdtrko,u,v,w,f)
+              is_forced_rk,velf,bforce,gacc,beta,scalars,dudtrko,dvdtrko,dwdtrko,u,v,w,f, &
+              istep,time,lo,ng,l(2),zc)
+      call profile_stop(prof_momentum)
+      call profile_start(prof_diffusion)
+      if(is_inlet_replay.and.irk==1) call replay_prefetch()
+      if(is_inlet_replay) call replay_prepare(inlet_stage_times(irk))
       if(is_impdiff) then
+        if(is_inlet_replay.and..not.is_impdiff_1d) &
+          call replay_helmholtz_rhs(dli(1),rhsbu%x,rhsbv%x,rhsbw%x)
         alpha = -.5*visc*dtrk
         call solve_helmholtz(n,nh_v,ng,hi,arrplanu,normfftu,alpha, &
-                             lambdaxyu,au,bu,cu,rhsbu%x,rhsbu%y,rhsbu%z,is_bound,cbcvel(:,:,1),['f','c','c'],u)
+                             lambdaxyu,au,bu,cu,rhsbu%x,rhsbu%y,rhsbu%z,is_bound,cbc_u,['f','c','c'],u)
         call solve_helmholtz(n,nh_v,ng,hi,arrplanv,normfftv,alpha, &
-                             lambdaxyv,av,bv,cv,rhsbv%x,rhsbv%y,rhsbv%z,is_bound,cbcvel(:,:,2),['c','f','c'],v)
+                             lambdaxyv,av,bv,cv,rhsbv%x,rhsbv%y,rhsbv%z,is_bound,cbc_v,['c','f','c'],v)
         call solve_helmholtz(n,nh_v,ng,hi,arrplanw,normfftw,alpha, &
-                             lambdaxyw,aw,bw,cw,rhsbw%x,rhsbw%y,rhsbw%z,is_bound,cbcvel(:,:,3),['c','c','f'],w)
+                             lambdaxyw,aw,bw,cw,rhsbw%x,rhsbw%y,rhsbw%z,is_bound,cbc_w,['c','c','f'],w)
       end if
+      call profile_stop(prof_diffusion)
+      call profile_start(prof_boundary_rhs)
       if(is_bulk_forcing_wall_shear) then
         call bulk_forcing_wall_shear(irk,rkcoeff(:,irk),dt,n,nh_v,nh_g,ng,lo,l,dli,dzc,dzci,dzfi,dzci_g,dzfi_g, &
                                      grid_vol_ratio_c,grid_vol_ratio_f,visc,is_bound,is_forced,velf,bforce,tau,tauo,u,v,w,f)
       end if
       dpdl(:) = dpdl(:) + f(:)
-      call bounduvw(cbcvel,n,nh_v,nh_g,bcvel,nb,is_bound,dl,dzc,dzf,u,v,w,.false.,-1)
+      call bounduvw(cbcvel,n,nh_v,nh_g,bcvel,nb,is_bound,dl,dzc,dzf,u,v,w,.false.,-1, &
+                    istep=istep,rkpar=rkcoeff(:,irk),dt=dt,visc=visc,lo=lo,ng=ng,zc=zc)
+      if(is_ibm) then
+        ! As in the original Yang--Balaras implementation: reconstruct the
+        ! provisional velocity AFTER Helmholtz and BEFORE the pressure solve.
+        call ibm_apply(n,nh_v,u,v,w)
+        call bounduvw(cbcvel,n,nh_v,nh_g,bcvel,nb,is_bound,dl,dzc,dzf,u,v,w,.false.,-1, &
+                      istep=istep,rkpar=rkcoeff(:,irk),dt=dt,visc=visc,lo=lo,ng=ng,zc=zc)
+      end if
       call fillps(n,nh_v,nh_p,nh_g,dli,dzfi,dtrki,u,v,w,pp)
       call updt_rhs_b(['c','c','c'],cbcpre,n,nh_p,is_bound,rhsbp%x,rhsbp%y,rhsbp%z,pp)
+      call profile_stop(prof_boundary_rhs)
+      call profile_start(prof_poisson)
       call solver(n,nh_p,ng,arrplanp,normfftp,lambdaxyp,ap,bp,cp,cbcpre,['c','c','c'],pp,is_dtdma_update_p,ap_d,cp_d, &
                   .not.is_impdiff)
+      call profile_stop(prof_poisson)
+      call profile_start(prof_projection)
       call boundp(cbcpre,n,nh_p,nh_g,bcpre,nb,is_bound,dl,dzc,pp)
       call correc(n,nh_v,nh_p,nh_g,dli,dzci,dtrk,pp,u,v,w)
-      call bounduvw(cbcvel,n,nh_v,nh_g,bcvel,nb,is_bound,dl,dzc,dzf,u,v,w,.true.,1,0)
+      call bounduvw(cbcvel,n,nh_v,nh_g,bcvel,nb,is_bound,dl,dzc,dzf,u,v,w,.true.,1,0, &
+                    istep=istep,rkpar=rkcoeff(:,irk),dt=dt,visc=visc,lo=lo,ng=ng,zc=zc)
       call updatep(n,nh_p,nh_g,dli,dzci,dzfi,alpha,pp,p)
       call boundp(cbcpre,n,nh_p,nh_g,bcpre,nb,is_bound,dl,dzc,p,1)
+      call profile_stop(prof_projection)
     end do
+    call profile_start(prof_output)
     dpdl(:)     = -dpdl(:)*dti
     fs(1:nscal) = fs(1:nscal)*dti
+    !
+    if(is_inlet_record) call record_step(istep,u,v,w,p)
     !
     ! check simulation stopping criteria
     !
@@ -539,6 +661,13 @@ program cans
       dti = 1./dt
       call chkdiv(lo,hi,nh_v,nh_g,l,dli,dzfi,u,v,w,divtot,divmax)
       if(myid == 0) print*, 'Velocity divergence norms: Mean = ', divtot, '| Maximum = ', divmax
+      if(is_ibm) then
+        call ibm_diagnostics(nh_v,u,v,w,ibm_solid_max,ibm_residual_max)
+        var(1:4)=[time,real(istep,rp),ibm_solid_max,ibm_residual_max]
+        call out0d(trim(datadir)//'ibm_velocity.out',4,var)
+        if(myid==0) print*, 'IBM after projection: max solid velocity / reconstruction residual = ', &
+                            ibm_solid_max,ibm_residual_max
+      end if
       if((divmax > small.and..not.is_mask_divergence_check).or.is_nan(divtot)) then
         if(myid == 0) print*, 'ERROR: maximum divergence is too large.'
         if(myid == 0) print*, 'Aborting...'
@@ -613,6 +742,11 @@ program cans
       end do
       include 'out3d.h90'
     end if
+    if(iout3dcrop > 0.and.mod(istep,max(iout3dcrop,1)) == 0 .and. istep>0) then
+      !$acc wait
+      !$acc update self(u,v,w,p)
+      include 'out3dcrop.h90'
+    end if
     if((isave > 0.or.tsave > 0.).and.(.not.kill).and.(is_output_due(istep,isave,tsave,time_start,time).or.is_done)) then
       if(is_overwrite_save.and.nsaves_max <= 0) then
         filename = 'fld'
@@ -631,46 +765,22 @@ program cans
         !$acc update self(scalars(iscal)%val)
       end do
       is_save_tmp = trim(io_ext) /= '.bp'
-      do is=1,4+nscal
-        fname_save = trim(datadir)//trim(filename)//'_'//trim(c_io_vars(is))//trim(io_ext)
-        if(is_save_tmp) fname_save = trim(datadir)//'fld_'//trim(c_io_vars(is))//'.tmp'//trim(io_ext)
-        select case(trim(c_io_vars(is)))
-        case('u')
-          call load_one('w',trim(fname_save), &
-                        MPI_COMM_WORLD,ng,nh_io(:,is),nh_g,lo,hi,io_vars(is)%arr,trim(c_io_vars(is)),time,istep, &
-                        xf_g,yc_g,zc_g)
-        case('v')
-          call load_one('w',trim(fname_save), &
-                        MPI_COMM_WORLD,ng,nh_io(:,is),nh_g,lo,hi,io_vars(is)%arr,trim(c_io_vars(is)),time,istep, &
-                        xc_g,yf_g,zc_g)
-        case('w')
-          call load_one('w',trim(fname_save), &
-                        MPI_COMM_WORLD,ng,nh_io(:,is),nh_g,lo,hi,io_vars(is)%arr,trim(c_io_vars(is)),time,istep, &
-                        xc_g,yc_g,zf_g)
-        case default
-          call load_one('w',trim(fname_save), &
-                        MPI_COMM_WORLD,ng,nh_io(:,is),nh_g,lo,hi,io_vars(is)%arr,trim(c_io_vars(is)),time,istep, &
-                        xc_g,yc_g,zc_g)
-        end select
-      end do
+      fname_save = trim(datadir)//trim(filename)//trim(io_ext)
+      if(is_save_tmp) fname_save = trim(datadir)//'fld.tmp'//trim(io_ext)
+      call load_all('w',trim(fname_save),MPI_COMM_WORLD,ng,nh_v,nh_p,nh_s,nh_g, &
+                    lo,hi,nscal,u,v,w,p,scalars,time,istep,xc_g,yc_g,zc_g)
       if(is_save_tmp) then
         call MPI_BARRIER(MPI_COMM_WORLD,ierr)
-        if(myid == 0) then
-          do is=1,4+nscal
-            istat = rename_file(trim(datadir)//'fld_'//trim(c_io_vars(is))//'.tmp'//trim(io_ext), &
-                                trim(datadir)//trim(filename)//'_'//trim(c_io_vars(is))//trim(io_ext))
-            if(istat /= 0) print*, 'WARNING: could not rename the temporary checkpoint file of ', trim(c_io_vars(is)), '.'
-          end do
+        istat = 0
+        if(myid == 0) istat = rename_file(trim(fname_save),trim(datadir)//trim(filename)//trim(io_ext))
+        call MPI_BCAST(istat,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
+        if(istat /= 0) then
+          if(myid == 0) print*, 'ERROR: could not rename the temporary checkpoint file.'
+          call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
         end if
       end if
       if(.not.is_overwrite_save.or.nsaves_max > 0) then
-        !
-        ! fld_*.<ext> -> last checkpoint file (symbolic link)
-        !
-        do is=1,4+nscal
-          call gen_alias(myid,trim(datadir),trim(filename)//'_'//trim(c_io_vars(is))//trim(io_ext), &
-                         'fld_'//trim(c_io_vars(is))//trim(io_ext))
-        end do
+        call gen_alias(myid,trim(datadir),trim(filename)//trim(io_ext),'fld'//trim(io_ext))
       end if
       if(is_overwrite_save.and.nsaves_max > 0) then
         var(1) = 1.*istep
@@ -678,8 +788,20 @@ program cans
         var(3) = 1.*savecounter
         call out0d(trim(datadir)//'log_checkpoints.out',3,var)
       end if
+      !---------------- TRIPPING ----------------
+      if (myid == 0 .and. at /= 0._rp) then
+        if(is_overwrite_save.and.nsaves_max <= 0) then
+          call save_trip_checkpoint(trim(datadir)//'trip_save.dat')
+        else
+          trip_filename = 'trip'//trim(filename(4:))
+          call save_trip_checkpoint(trim(datadir)//trim(trip_filename)//'.dat')
+          call gen_alias(myid,trim(datadir),trim(trip_filename)//'.dat','trip_save.dat')
+        end if
+      end if
       if(myid == 0) print*, '*** Checkpoint saved at time = ', time, 'time step = ', istep, '. ***'
     end if
+    call profile_stop(prof_output)
+    call profile_end_step()
     if(is_timing) then
       !$acc wait(1)
       dt12 = MPI_WTIME()-dt12
@@ -693,6 +815,10 @@ program cans
   !
   ! clear ffts
   !
+  call profile_print()
+  call replay_finalize()
+  call ibm_finalize()
+  call record_finalize()
   call fftend(arrplanp)
   if(is_impdiff .and. .not.is_impdiff_1d) then
     call fftend(arrplanu)

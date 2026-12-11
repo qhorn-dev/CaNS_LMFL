@@ -11,7 +11,37 @@ module mod_utils
 #if defined(_OPENACC)
   public device_memory_footprint
 #endif
+  public copy_file
 contains
+  subroutine copy_file(src,dest)
+    use mod_posix, only: remove_file,rename_file
+    character(len=*), intent(in) :: src,dest
+    integer :: in_unit,out_unit,ios,istat
+    character(len=1024) :: line
+    character(len=:), allocatable :: tmp
+    open(newunit=in_unit,file=src,status='old',action='read',iostat=ios)
+    if(ios /= 0) then
+      print*, 'ERROR: cannot read ',src
+      return
+    end if
+    tmp = trim(dest)//'.tmp'
+    istat = remove_file(tmp)
+    open(newunit=out_unit,file=tmp,status='new',action='write',iostat=ios)
+    if(ios /= 0) then
+      print*, 'ERROR: cannot write ',tmp
+      close(in_unit)
+      return
+    end if
+    do
+      read(in_unit,'(A)',iostat=ios) line
+      if(ios /= 0) exit
+      write(out_unit,'(A)') trim(line)
+    end do
+    close(in_unit)
+    close(out_unit)
+    istat = rename_file(tmp,dest)
+    if(istat /= 0) print*, 'ERROR: cannot replace ',dest
+  end subroutine copy_file
   subroutine bulk_mean(n,nh,nh_g,grid_vol_ratio,p,mean)
     !
     ! compute the mean value of an observable over the entire domain

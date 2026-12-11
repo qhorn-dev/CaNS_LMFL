@@ -32,6 +32,8 @@ integer , protected, dimension(3) :: ng
 real(rp), protected, dimension(3) :: l
 integer , protected :: gtype
 real(rp), protected :: gr
+real(rp), protected :: at = 0._rp, fringe_frac = 0.9_rp
+logical, protected :: is_fringe = .false.
 real(rp), protected :: cfl,dtmax,dt_f
 real(rp), protected :: visci
 !
@@ -44,6 +46,27 @@ logical , protected, dimension(3) :: stop_type
 logical , protected :: restart,is_overwrite_save
 integer , protected :: nsaves_max
 integer , protected :: icheck,iout0d,iout1d,iout2d,iout3d,isave
+logical , protected :: is_simple_writing = .false.
+!---------------- SAVE_PLANS ----------------
+logical, protected :: is_inlet_record = .false.
+integer, parameter :: max_record_positions = 128
+real(dp), parameter :: unset_x0 = -huge(1._dp)
+real(dp), protected :: x0(max_record_positions) = unset_x0
+integer, protected :: save_freq = 0
+integer, protected :: ix0 = 0 ! legacy single grid index
+!-------------- END SAVE_PLANS --------------
+!---------------- INLET_REPLAY ----------------
+logical, protected :: is_inlet_replay = .false.
+integer, protected :: inlet_buffer_planes = 1000, inlet_readers = 32
+real(dp), protected :: inlet_time_offset = 0._dp
+character(len=1024), protected :: inlet_directory = '../inlets'
+character(len=64), protected :: inlet_variables(3) = [character(len=64) :: 'u','v','w']
+character(len=64), protected :: inlet_time_variable = 'time', inlet_y_dimension = 'y', inlet_z_dimension = 'z'
+!-------------- END INLET_REPLAY ---------------
+!---------------- SAVE_CROP ----------------
+integer, protected :: iout3dcrop = 0
+integer, protected :: imin = 1, imax = -1, jmin = 1, jmax = -1, kmin = 1, kmax = -1
+!-------------- END SAVE_CROP ---------------
 real(rp), protected :: tout0d,tout1d,tout2d,tout3d,tsave
 !
 integer , dimension(2) :: dims ! not protected -> overwritten when autotuning
@@ -103,17 +126,25 @@ logical, protected :: is_impdiff = .false., is_impdiff_1d = .false., &
                       is_poisson_dtdma = .false., &
                       is_fast_mom_kernels = .true., &
                       is_gridpoint_natural_channel = .false.
+logical, protected :: is_xy_pipeline = .true.
 !
 ! halo widths of the velocity, pressure, and scalar fields; the grid arrays take the largest
 ! (one layer suffices for CaNS; extensions with wider stencils may increase them here)
 !
 integer, parameter :: nh_v = 1, nh_p = 1, nh_s = 1, nh_g = max(nh_v,nh_p,nh_s)
 !
+! Fixed Yang--Balaras immersed box. Negative values select automatic geometry:
+! a cube of side 0.15*minval(l), centred at x=0.35*l(1), y=0.5*l(2), z_min=0.
+!
+logical, protected :: is_ibm = .false.
+real(rp), protected :: ibm_origin(3) = -1._rp, ibm_size(3) = -1._rp
+!
 ! i/o backend parameters
 !
 character(len=16), protected :: io_backend = 'mpiio'
 character(len=6) , protected :: io_ext = '.bin'
 logical          , protected :: is_use_compression = .false.
+logical          , protected :: is_full_output = .false.
 
 contains
   subroutine read_input(myid)
@@ -124,11 +155,11 @@ contains
     integer, intent(in) :: myid
     integer :: iunit,ierr,numarg
     character(len=1024) :: c_iomsg
-    logical :: is_io_fallback
+    logical :: is_io_fallback, is_poisson_pcr_tdma
     namelist /dns/ &
                   ng, &
                   l, &
-                  gtype,gr, &
+                  gtype,gr,at,is_fringe,fringe_frac, &
                   cfl,dtmax,dt_f, &
                   visci, &
                   inivel, &
@@ -136,7 +167,7 @@ contains
                   nstep,time_max,tw_max, &
                   stop_type, &
                   restart,is_overwrite_save,nsaves_max, &
-                  icheck,iout0d,iout1d,iout2d,iout3d,isave, &
+                  icheck,iout0d,iout1d,iout2d,iout3d,isave,is_simple_writing, &
                   tout0d,tout1d,tout2d,tout3d,tsave, &
                   cbcvel,cbcpre,bcvel,bcpre, &
                   bforce, &
@@ -148,7 +179,7 @@ contains
                   dims,ipencil_axis
     namelist /io/  &
                   io_backend, &
-                  is_use_compression
+                  is_use_compression,is_full_output
 #if defined(_OPENACC) && !defined(_USE_DIEZDECOMP)
     namelist /cudecomp/ &
                        cudecomp_t_comm_backend,cudecomp_is_t_enable_nccl,cudecomp_is_t_enable_nvshmem, &
@@ -164,15 +195,26 @@ contains
                      is_boussinesq_buoyancy
     namelist /numerics/ &
                        is_impdiff,is_impdiff_1d, &
-                       is_poisson_dtdma, &
-                       is_gridpoint_natural_channel
+                       is_poisson_dtdma,is_poisson_pcr_tdma, &
+                       is_gridpoint_natural_channel,is_xy_pipeline
     namelist /other_options/ &
                             is_debug,is_debug_poisson, &
                             is_timing, &
                             is_mask_divergence_check
+    namelist /save_inlet/ is_inlet_record,x0,ix0,save_freq
+    namelist /save_plans/ &
+                       is_inlet_record, &
+                       save_freq,x0,ix0
+    namelist /inlet_replay/ is_inlet_replay,inlet_directory,inlet_buffer_planes,inlet_readers, &
+                            inlet_time_offset,inlet_variables,inlet_time_variable,inlet_y_dimension,inlet_z_dimension
+    namelist /save_crop/ &
+                       iout3dcrop, &
+                       imin,imax,jmin,jmax,kmin,kmax
+    namelist /immersed_boundary/ is_ibm,ibm_origin,ibm_size
     !
     ! defaults
     !
+    is_poisson_pcr_tdma = .false.
     dt_f = -1.
     tout0d = 0.; tout1d = 0.; tout2d = 0.; tout3d = 0.; tsave = 0.
     is_bulk_forcing_wall_shear = .false.
@@ -346,6 +388,7 @@ contains
         error stop
       end if
       if(is_impdiff_1d) is_impdiff = .true.
+      is_poisson_dtdma = is_poisson_dtdma.or.is_poisson_pcr_tdma
       !
       ! read `other_options` namelist
       !
@@ -399,6 +442,36 @@ contains
       end if
       if(is_use_compression .and. trim(io_backend) == 'mpiio') then
         if(myid == 0) print*, 'Warning: compression is ignored for `io_backend = mpiio`.'
+      end if
+      rewind(iunit)
+      read(iunit,nml=save_inlet,iostat=ierr,iomsg=c_iomsg)
+      if(ierr /= 0 .and. ierr /= iostat_end) then
+        if(myid == 0) print*, 'ERROR: reading `save_inlet` namelist: ', trim(c_iomsg)
+        call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+      end if
+      rewind(iunit)
+      read(iunit,nml=save_plans,iostat=ierr,iomsg=c_iomsg)
+      if(ierr /= 0 .and. ierr /= iostat_end) then
+        if(myid == 0) print*, 'ERROR: reading `save_plans` namelist: ', trim(c_iomsg)
+        call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+      end if
+      rewind(iunit)
+      read(iunit,nml=inlet_replay,iostat=ierr,iomsg=c_iomsg)
+      if(ierr /= 0 .and. ierr /= iostat_end) then
+        if(myid == 0) print*, 'ERROR: reading `inlet_replay` namelist: ', trim(c_iomsg)
+        call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+      end if
+      rewind(iunit)
+      read(iunit,nml=save_crop,iostat=ierr,iomsg=c_iomsg)
+      if(ierr /= 0 .and. ierr /= iostat_end) then
+        if(myid == 0) print*, 'ERROR: reading `save_crop` namelist: ', trim(c_iomsg)
+        call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+      end if
+      rewind(iunit)
+      read(iunit,nml=immersed_boundary,iostat=ierr,iomsg=c_iomsg)
+      if(ierr /= 0 .and. ierr /= iostat_end) then
+        if(myid == 0) print*, 'ERROR: reading `immersed_boundary` namelist: ', trim(c_iomsg)
+        call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
       end if
     close(iunit)
   end subroutine read_input

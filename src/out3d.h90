@@ -33,6 +33,7 @@
   call write_visu_3d(datadir,'vex_fld_'//fldnum//trim(io_ext),'log_visu_3d.out','Velocity_X', &
                      ng,[nh_v,nh_v,nh_v],nh_g,lo,hi,[1,1,1],[ng(1),ng(2),ng(3)],[1,1,1],time,istep, &
                      u,xc_g,yc_g,zc_g,.true.)
+  if(is_full_output) then
   call write_visu_3d(datadir,'vey_fld_'//fldnum//trim(io_ext),'log_visu_3d.out','Velocity_Y', &
                      ng,[nh_v,nh_v,nh_v],nh_g,lo,hi,[1,1,1],[ng(1),ng(2),ng(3)],[1,1,1],time,istep, &
                      v,xc_g,yc_g,zc_g,.true.)
@@ -48,3 +49,4 @@
                        ng,[nh_s,nh_s,nh_s],nh_g,lo,hi,[1,1,1],[ng(1),ng(2),ng(3)],[1,1,1],time,istep, &
                        scalars(iscal)%val,xc_g,yc_g,zc_g,.true.)
   end do
+  end if

@@ -26,9 +26,13 @@ module mod_solver_gpu
                                  ch => handle,gd => gd_poi, gd_io => gd_poi_io, &
                                  istream => istream_acc_queue_1_comm_lib
   use mod_fft            , only: fft_gpu,fft_gpu_layout
-  use mod_param          , only: ipencil_axis,is_poisson_dtdma, &
+  use mod_param          , only: ipencil_axis,is_poisson_dtdma,cbcpre,is_xy_pipeline, &
                                  is_diezdecomp_x2z_z2x_transposes
+#if !defined(_USE_HIP) && !defined(_USE_DIEZDECOMP)
+  use mod_xy_pipeline, only: xy_pipeline
+#endif
   use mod_types
+  use mod_profile, only: profile_start,profile_stop,prof_transpose,prof_tridiagonal
   implicit none
   private
   public solver_gpu,solver_gaussel_z_gpu
@@ -57,6 +61,7 @@ module mod_solver_gpu
     logical :: is_periodic_z
     integer, dimension(3) :: n_x,n_y,n_z,n_z_0,lo_z_0,hi_z_0,pad_io
     type(cudecompPencilInfo) :: ap_io
+    logical :: is_xzy,is_yxz
     integer :: istat
     logical :: is_dtdma_update_
     real(rp) :: norm
@@ -66,6 +71,12 @@ module mod_solver_gpu
     is_dtdma_update_ = .true.
     if(present(is_dtdma_update)) is_dtdma_update_ = is_dtdma_update
     !
+#if !defined(_USE_DIEZDECOMP)
+    is_xzy = ap_x%order(2) == 3
+    is_yxz = ap_y%order(2) == 1
+#else
+    is_xzy = .false.; is_yxz = .false.
+#endif
     n_z_0(:) = ap_z_0%shape(:)
     lo_z_0(:) = ap_z_0%lo(:)
     hi_z_0(:) = ap_z_0%hi(:)
@@ -93,7 +104,11 @@ module mod_solver_gpu
       do k=1,n(3)
         do j=1,n(2)
           do i=1,n(1)
-            px(i,j,k) = p(i,j,k)
+            if(is_xzy) then
+                px(i,k,j) = p(i,j,k)
+              else
+                px(i,j,k) = p(i,j,k)
+              end if
           end do
         end do
       end do
@@ -103,11 +118,13 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
       !$acc host_data use_device(p,px,work)
 #endif
+      call profile_start(prof_transpose)
       istat = cudecompTransposeYtoX(ch,gd_io,p ,px,work,dtype_rp,input_halo_extents  = [nh,nh,nh], &
                                                                  output_halo_extents = [0,0,0], &
                                                                  input_padding       = [0,0,0], &
                                                                  output_padding      = pad_io, &
                                                                  stream=istream)
+      call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
       !$acc end host_data
 #endif
@@ -119,12 +136,16 @@ module mod_solver_gpu
         pad_io(ap_y%order(:)) = pad_io(:)
         !$acc host_data use_device(p,py,px,work)
 #endif
+        call profile_start(prof_transpose)
         istat = cudecompTransposeZtoY(ch,gd_io,p ,py,work,dtype_rp,input_halo_extents  = [nh,nh,nh], &
                                                                    output_halo_extents = [0,0,0], &
                                                                    input_padding       = [0,0,0], &
                                                                    output_padding      = pad_io, &
                                                                    stream=istream)
+        call profile_stop(prof_transpose)
+        call profile_start(prof_transpose)
         istat = cudecompTransposeYtoX(ch,gd   ,py,px,work,dtype_rp,stream=istream)
+        call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
       !$acc end host_data
 #endif
@@ -138,22 +159,34 @@ module mod_solver_gpu
             end do
           end do
         end do
+        call profile_start(prof_transpose)
         istat = diezdecompTransposeZtoX(ch,gd,pz,px,work,dtype_rp,stream=istream)
+        call profile_stop(prof_transpose)
 #endif
       end if
     end select
     !
+#if !defined(_USE_HIP) && !defined(_USE_DIEZDECOMP)
+    if(is_xy_pipeline.and.all(c_or_f=='c').and.all(bc==cbcpre)) then
+      call xy_pipeline('F',ng,bc,c_or_f,px,py,arrplan)
+    else
+#endif
     call fft_gpu('F',bc(0,1)//bc(1,1),c_or_f(1),ng(1),n_x,arrplan(1,1),px,pfft_tmp_x)
     !
 #if !defined(_USE_DIEZDECOMP)
     !$acc host_data use_device(px,py,work)
 #endif
+    call profile_start(prof_transpose)
     istat = cudecompTransposeXtoY(ch,gd,px,py,work,dtype_rp,stream=istream)
+    call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
     !$acc end host_data
 #endif
     !
     call fft_gpu('F',bc(0,2)//bc(1,2),c_or_f(2),ng(2),n_y,arrplan(1,2),py,pfft_tmp_y)
+#if !defined(_USE_HIP) && !defined(_USE_DIEZDECOMP)
+    end if
+#endif
     !
     q = merge(1,0,(c_or_f(3) == 'f').and.(bc(1,3) /= 'P').and.(hi_z_0(3) == ng(3)))
     is_periodic_z = bc(0,3)//bc(1,3) == 'PP'
@@ -161,17 +194,23 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
       !$acc host_data use_device(py,pz,work)
 #endif
+      call profile_start(prof_transpose)
       istat = cudecompTransposeYtoZ(ch,gd,py,pz,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
       !$acc end host_data
 #endif
       !
+      call profile_start(prof_tridiagonal)
       call gaussel_gpu(n_z_0(1),n_z_0(2),n_z_0(3)-q,0,a,b,c,is_periodic_z,norm,pz,work,pz_aux_1,lambdaxy,is_cache_aux)
+      call profile_stop(prof_tridiagonal)
       !
 #if !defined(_USE_DIEZDECOMP)
       !$acc host_data use_device(pz,py,work)
 #endif
+      call profile_start(prof_transpose)
       istat = cudecompTransposeZtoY(ch,gd,pz,py,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
       !$acc end host_data
 #endif
@@ -189,13 +228,19 @@ module mod_solver_gpu
         do k=1,n_y_3
           do j=1,n_y_2
             do i=1,n_y_1
-              pz(i,j,k) = py(j,k,i)
+              if(is_yxz) then
+                pz(i,j,k) = py(j,i,k)
+              else
+                pz(i,j,k) = py(j,k,i)
+              end if
             end do
           end do
         end do
       end block
       !
+      call profile_start(prof_tridiagonal)
       call gaussel_dtdma_gpu(n_z_0(1),n_z_0(2),n_z_0(3)-q,lo_z_0(3),0,a,b,c,is_periodic_z,norm,pz,work,pz_aux_1,is_dtdma_update_,lambdaxy,aa_z,cc_z)
+      call profile_stop(prof_tridiagonal)
       if(present(is_dtdma_update)) is_dtdma_update = is_dtdma_update_
       !
       block
@@ -211,24 +256,38 @@ module mod_solver_gpu
         do k=1,n_y_3
           do j=1,n_y_2
             do i=1,n_y_1
-              py(j,k,i) = pz(i,j,k)
+              if(is_yxz) then
+                py(j,i,k) = pz(i,j,k)
+              else
+                py(j,k,i) = pz(i,j,k)
+              end if
             end do
           end do
         end do
       end block
     end if
     !
+#if !defined(_USE_HIP) && !defined(_USE_DIEZDECOMP)
+    if(is_xy_pipeline.and.all(c_or_f=='c').and.all(bc==cbcpre)) then
+      call xy_pipeline('B',ng,bc,c_or_f,px,py,arrplan)
+    else
+#endif
     call fft_gpu('B',bc(0,2)//bc(1,2),c_or_f(2),ng(2),n_y,arrplan(2,2),py,pfft_tmp_y)
     !
 #if !defined(_USE_DIEZDECOMP)
     !$acc host_data use_device(py,px,work)
 #endif
+    call profile_start(prof_transpose)
     istat = cudecompTransposeYtoX(ch,gd,py,px,work,dtype_rp,stream=istream)
+    call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
     !$acc end host_data
 #endif
     !
     call fft_gpu('B',bc(0,1)//bc(1,1),c_or_f(1),ng(1),n_x,arrplan(2,1),px,pfft_tmp_x)
+#if !defined(_USE_HIP) && !defined(_USE_DIEZDECOMP)
+    end if
+#endif
     !
     select case(ipencil_axis)
     case(1)
@@ -236,7 +295,11 @@ module mod_solver_gpu
       do k=1,n(3)
         do j=1,n(2)
           do i=1,n(1)
-            p(i,j,k) = px(i,j,k)
+            if(is_xzy) then
+                p(i,j,k) = px(i,k,j)
+              else
+                p(i,j,k) = px(i,j,k)
+              end if
           end do
         end do
       end do
@@ -244,11 +307,13 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
       !$acc host_data use_device(px,p,work)
 #endif
+      call profile_start(prof_transpose)
       istat = cudecompTransposeXtoY(ch,gd_io,px,p ,work,dtype_rp,input_halo_extents  = [0,0,0], &
                                                                  output_halo_extents = [nh,nh,nh], &
                                                                  input_padding       = pad_io, &
                                                                  output_padding      = [0,0,0], &
                                                                  stream=istream)
+      call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
       !$acc end host_data
 #endif
@@ -257,18 +322,24 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
         !$acc host_data use_device(px,py,p,work)
 #endif
+        call profile_start(prof_transpose)
         istat = cudecompTransposeXtoY(ch,gd   ,px,py,work,dtype_rp,stream=istream)
+        call profile_stop(prof_transpose)
+        call profile_start(prof_transpose)
         istat = cudecompTransposeYtoZ(ch,gd_io,py,p ,work,dtype_rp,input_halo_extents  = [0,0,0], &
                                                                    output_halo_extents = [nh,nh,nh], &
                                                                    input_padding       = pad_io, &
                                                                    output_padding      = [0,0,0], &
                                                                    stream=istream)
+        call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
       !$acc end host_data
 #endif
       else
 #if defined(_USE_DIEZDECOMP)
+        call profile_start(prof_transpose)
         istat = diezdecompTransposeXtoZ(ch,gd,px,pz,work,dtype_rp,stream=istream)
+        call profile_stop(prof_transpose)
         !$acc parallel loop collapse(3) default(present) async(1)
         do k=1,n(3)
           do j=1,n(2)
@@ -623,8 +694,12 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
         !$acc host_data use_device(aa_y,cc_y,aa_z_save,cc_z_save,work)
 #endif
+        call profile_start(prof_transpose)
         istat = cudecompTransposeYtoZ(ch,gd_dtdma,aa_y,aa_z_save,work,dtype_rp,stream=istream)
+        call profile_stop(prof_transpose)
+        call profile_start(prof_transpose)
         istat = cudecompTransposeYtoZ(ch,gd_dtdma,cc_y,cc_z_save,work,dtype_rp,stream=istream)
+        call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
         !$acc end host_data
 #endif
@@ -642,8 +717,12 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
       !$acc host_data use_device(aa_y,cc_y,aa_z,cc_z,work)
 #endif
+      call profile_start(prof_transpose)
       istat = cudecompTransposeYtoZ(ch,gd_dtdma,aa_y,aa_z,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
+      call profile_start(prof_transpose)
       istat = cudecompTransposeYtoZ(ch,gd_dtdma,cc_y,cc_z,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
       !$acc end host_data
 #endif
@@ -651,7 +730,9 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
     !$acc host_data use_device(pp_y,pp_z,work)
 #endif
+    call profile_start(prof_transpose)
     istat = cudecompTransposeYtoZ(ch,gd_dtdma,pp_y,pp_z,work,dtype_rp,stream=istream)
+    call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
     !$acc end host_data
 #endif
@@ -738,7 +819,9 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
     !$acc host_data use_device(pp_z,pp_y,work)
 #endif
+    call profile_start(prof_transpose)
     istat = cudecompTransposeZtoY(ch,gd_dtdma,pp_z,pp_y,work,dtype_rp,stream=istream)
+    call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
     !$acc end host_data
 #endif
@@ -956,10 +1039,14 @@ module mod_solver_gpu
 #endif
     if((.not.is_diezdecomp_x2z_z2x_transposes).or.(ipencil_axis == 2)) then
       if(ipencil_axis == 1) istat = cudecompTransposeXtoY(ch,gd_dtdma,pp_x,pp_y,work,dtype_rp,stream=istream)
+      call profile_start(prof_transpose)
       istat = cudecompTransposeYtoZ(ch,gd_dtdma,pp_y,pp_z,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
     else
 #if defined(_USE_DIEZDECOMP)
+      call profile_start(prof_transpose)
       istat = diezdecompTransposeXtoZ(ch,gd_dtdma,pp_x,pp_z,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
 #endif
     end if
 #if !defined(_USE_DIEZDECOMP)
@@ -1000,11 +1087,15 @@ module mod_solver_gpu
     !$acc host_data use_device(pp_z,pp_y,pp_x,work)
 #endif
     if((.not.is_diezdecomp_x2z_z2x_transposes).or.(ipencil_axis == 2)) then
+      call profile_start(prof_transpose)
       istat = cudecompTransposeZtoY(ch,gd_dtdma,pp_z,pp_y,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
       if(ipencil_axis == 1) istat = cudecompTransposeYtoX(ch,gd_dtdma,pp_y,pp_x,work,dtype_rp,stream=istream)
     else
 #if defined(_USE_DIEZDECOMP)
+      call profile_start(prof_transpose)
       istat = diezdecompTransposeZtoX(ch,gd_dtdma,pp_z,pp_x,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
 #endif
     end if
 #if !defined(_USE_DIEZDECOMP)
@@ -1044,8 +1135,15 @@ module mod_solver_gpu
     integer, dimension(3) :: n_x,n_y,n_z,n_z_0
     integer               :: lo_z,hi_z
     logical :: is_no_decomp_z
+    logical :: is_xzy,is_yxz
     integer :: istat
     !
+#if !defined(_USE_DIEZDECOMP)
+    is_xzy = ap_x%order(2) == 3
+    is_yxz = ap_y%order(2) == 1
+#else
+    is_xzy = .false.; is_yxz = .false.
+#endif
     n_z_0(:) = ap_z_0%shape(:)
     hi_z = hi(3)
     lo_z = hi(3)-n(3)+1
@@ -1055,6 +1153,10 @@ module mod_solver_gpu
       n_x(:) = ap_x%shape(:)
       n_y(:) = ap_y%shape(:)
       n_z(:) = ap_z%shape(:)
+#if !defined(_USE_DIEZDECOMP)
+      is_no_decomp_z = (ap_x%hi(findloc(ap_x%order,3,dim=1)) == ng(3).and. &
+                        ap_x%lo(findloc(ap_x%order,3,dim=1)) == 1).or.ipencil_axis == 3
+#endif
       if(.not.is_no_decomp_z) then
         px(1:n_x(1),1:n_x(2),1:n_x(3)) => solver_buf_0(1:product(int(n_x(:),i8)))
         if(cudecomp_is_t_in_place) then
@@ -1079,7 +1181,11 @@ module mod_solver_gpu
           do k=1,n(3)
             do j=1,n(2)
               do i=1,n(1)
+                if(is_xzy) then
+                px(i,k,j) = p(i,j,k)
+              else
                 px(i,j,k) = p(i,j,k)
+              end if
               end do
             end do
           end do
@@ -1087,11 +1193,17 @@ module mod_solver_gpu
           !$acc host_data use_device(px,py,pz,work)
 #endif
           if(.not.is_diezdecomp_x2z_z2x_transposes) then
+            call profile_start(prof_transpose)
             istat = cudecompTransposeXtoY(ch,gd,px,py,work,dtype_rp,stream=istream)
+            call profile_stop(prof_transpose)
+            call profile_start(prof_transpose)
             istat = cudecompTransposeYtoZ(ch,gd,py,pz,work,dtype_rp,stream=istream)
+            call profile_stop(prof_transpose)
           else
 #if defined(_USE_DIEZDECOMP)
+            call profile_start(prof_transpose)
             istat = diezdecompTransposeXtoZ(ch,gd,px,pz,work,dtype_rp,stream=istream)
+            call profile_stop(prof_transpose)
 #endif
           end if
 #if !defined(_USE_DIEZDECOMP)
@@ -1105,14 +1217,20 @@ module mod_solver_gpu
           do k=1,n(3)
             do j=1,n(2)
               do i=1,n(1)
+                if(is_yxz) then
+                py(j,i,k) = p(i,j,k)
+              else
                 py(j,k,i) = p(i,j,k)
+              end if
               end do
             end do
           end do
 #if !defined(_USE_DIEZDECOMP)
           !$acc host_data use_device(py,pz,work)
 #endif
+          call profile_start(prof_transpose)
           istat = cudecompTransposeYtoZ(ch,gd,py,pz,work,dtype_rp,stream=istream)
+          call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
           !$acc end host_data
 #endif
@@ -1125,17 +1243,23 @@ module mod_solver_gpu
     is_periodic_z = bcz(0)//bcz(1) == 'PP'
     if(.not.is_no_decomp_z) then
       if(.not.is_poisson_dtdma) then
+        call profile_start(prof_tridiagonal)
         call gaussel_gpu(n_z_0(1),n_z_0(2),n_z_0(3)-q,0,a,b,c,is_periodic_z,norm,pz,work,pz_aux_1)
+        call profile_stop(prof_tridiagonal)
       else
         block
           integer :: ng_q
           !
           ng_q = ng(3)-merge(1,0,(c_or_f(3) == 'f').and.(bcz(1) /= 'P'))
+          call profile_start(prof_tridiagonal)
           call gaussel_dtdma_gpu_fast_1d(n(1),n(2),n(3)-q,lo_z,nh,a(:ng_q),b(:ng_q),c(:ng_q),is_periodic_z,norm,p)
+          call profile_stop(prof_tridiagonal)
         end block
       end if
     else
+      call profile_start(prof_tridiagonal)
       call gaussel_gpu(n(1),n(2),n(3)-q,nh,a,b,c,is_periodic_z,norm,p,work,solver_buf_0)
+      call profile_stop(prof_tridiagonal)
     end if
     !
     if((.not.is_poisson_dtdma).and.(.not.is_no_decomp_z)) then
@@ -1145,11 +1269,17 @@ module mod_solver_gpu
         !$acc host_data use_device(pz,py,px,work)
 #endif
         if(.not.is_diezdecomp_x2z_z2x_transposes) then
+          call profile_start(prof_transpose)
           istat = cudecompTransposeZtoY(ch,gd,pz,py,work,dtype_rp,stream=istream)
+          call profile_stop(prof_transpose)
+          call profile_start(prof_transpose)
           istat = cudecompTransposeYtoX(ch,gd,py,px,work,dtype_rp,stream=istream)
+          call profile_stop(prof_transpose)
         else
 #if defined(_USE_DIEZDECOMP)
+          call profile_start(prof_transpose)
           istat = diezdecompTransposeZtoX(ch,gd,pz,px,work,dtype_rp,stream=istream)
+          call profile_stop(prof_transpose)
 #endif
         end if
 #if !defined(_USE_DIEZDECOMP)
@@ -1159,7 +1289,11 @@ module mod_solver_gpu
         do k=1,n(3)
           do j=1,n(2)
             do i=1,n(1)
-              p(i,j,k) = px(i,j,k)
+              if(is_xzy) then
+                p(i,j,k) = px(i,k,j)
+              else
+                p(i,j,k) = px(i,j,k)
+              end if
             end do
           end do
         end do
@@ -1167,7 +1301,9 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
         !$acc host_data use_device(pz,py,work)
 #endif
+        call profile_start(prof_transpose)
         istat = cudecompTransposeZtoY(ch,gd,pz,py,work,dtype_rp,stream=istream)
+        call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
         !$acc end host_data
 #endif
@@ -1178,7 +1314,11 @@ module mod_solver_gpu
         do k=1,n(3)
           do j=1,n(2)
             do i=1,n(1)
-              p(i,j,k) = py(j,k,i)
+              if(is_yxz) then
+                p(i,j,k) = py(j,i,k)
+              else
+                p(i,j,k) = py(j,k,i)
+              end if
             end do
           end do
         end do
@@ -1287,9 +1427,15 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
       !$acc host_data use_device(aa_y,bb_y,cc_y,aa_z,bb_z,cc_z,work)
 #endif
+      call profile_start(prof_transpose)
       istat = cudecompTransposeYtoZ(ch,gd_dtdma,aa_y,aa_z,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
+      call profile_start(prof_transpose)
       istat = cudecompTransposeYtoZ(ch,gd_dtdma,bb_y,bb_z,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
+      call profile_start(prof_transpose)
       istat = cudecompTransposeYtoZ(ch,gd_dtdma,cc_y,cc_z,work,dtype_rp,stream=istream)
+      call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
       !$acc end host_data
 #endif
@@ -1379,7 +1525,9 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
     !$acc host_data use_device(pp_y,pp_z,work)
 #endif
+    call profile_start(prof_transpose)
     istat = cudecompTransposeYtoZ(ch,gd_dtdma,pp_y,pp_z,work,dtype_rp,stream=istream)
+    call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
     !$acc end host_data
 #endif
@@ -1417,7 +1565,9 @@ module mod_solver_gpu
 #if !defined(_USE_DIEZDECOMP)
     !$acc host_data use_device(pp_z,pp_y,work)
 #endif
+    call profile_start(prof_transpose)
     istat = cudecompTransposeZtoY(ch,gd_dtdma,pp_z,pp_y,work,dtype_rp,stream=istream)
+    call profile_stop(prof_transpose)
 #if !defined(_USE_DIEZDECOMP)
     !$acc end host_data
 #endif

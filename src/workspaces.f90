@@ -9,6 +9,11 @@ module mod_workspaces
   use mod_types
   use mod_common_cudecomp, only: work,work_cuda,work_halo,work_halo_cuda,work_dtdma,work_dtdma_cuda
   use mod_utils          , only: f_sizeof
+  use mod_param, only: is_xy_pipeline
+  use mod_fft, only: set_cufft_wspace
+#if !defined(_USE_HIP) && !defined(_USE_DIEZDECOMP)
+  use mod_xy_pipeline, only: xy_pipeline_init,xy_pipeline_set_workspace,xy_pipeline_finalize
+#endif
   implicit none
   private
   public init_wspace_arrays,set_cufft_wspace,cudecomp_finalize
@@ -38,6 +43,12 @@ contains
     ! allocate cuDecomp workspace buffer for transposes (reused for FFTs and other temporaries)
     !
     max_wsize = -1
+#if !defined(_USE_HIP) && !defined(_USE_DIEZDECOMP)
+    if(is_xy_pipeline) then
+      call xy_pipeline_init(wsize)
+      max_wsize = max(max_wsize,wsize)
+    end if
+#endif
     !
     ! work space for temporaries, rounded up to 256 byte boundary
     !
@@ -52,6 +63,9 @@ contains
     !
     ! one can append more checks here (e.g., for spectra calculation)
     !
+#if defined(_USE_HIP)
+    call report_hip_memory('FFT/transpose workspace',max_wsize)
+#endif
     allocate(work(max_wsize))
     !$acc enter data create(work) if(is_use_diezdecomp)
 #if !defined(_USE_DIEZDECOMP)
@@ -69,6 +83,9 @@ contains
     !
     nh(:) = nh_g ! largest halo width
     istat = cudecompGetHaloWorkspaceSize(handle,gd_halo,ipencil,nh,max_wsize)
+#if defined(_USE_HIP)
+    call report_hip_memory('halo workspace',max_wsize)
+#endif
     allocate(work_halo(max_wsize))
     !
     !$acc enter data create(work_halo) if(is_use_diezdecomp)
@@ -84,6 +101,9 @@ contains
     ! allocate transpose buffers
     !
     wsize = max(ap_x_poi%size,ap_y_poi%size,ap_z_poi%size)
+#if defined(_USE_HIP)
+    call report_hip_memory('two solver buffers',2_i8*wsize)
+#endif
     allocate(solver_buf_0(wsize),solver_buf_1(wsize))
     !$acc enter data create(solver_buf_0,solver_buf_1)
     !$acc parallel loop default(present)
@@ -123,50 +143,50 @@ contains
     istream_acc_queue_1 = acc_get_hip_stream(1)
 #endif
     istream_acc_queue_1_comm_lib = istream_acc_queue_1
+#if !defined(_USE_HIP) && !defined(_USE_DIEZDECOMP)
+    if(is_xy_pipeline) call xy_pipeline_set_workspace
+#endif
 #if defined(_USE_DIEZDECOMP)
     istream_acc_queue_1_comm_lib = 1
 #endif
   end subroutine init_wspace_arrays
-  subroutine set_cufft_wspace(arrplan,istream)
-#if !defined(_USE_HIP)
-    use cufft
-#else
-    use, intrinsic :: iso_c_binding, only: C_PTR,c_loc
-    use hipfort_hipfft, only: cufftSetWorkArea => hipfftSetWorkArea_, &
-                              cufftSetStream   => hipfftSetStream_
+#if defined(_USE_HIP)
+  subroutine report_hip_memory(stage,nelements)
+    use, intrinsic :: iso_c_binding, only: c_int,c_size_t
+    use, intrinsic :: iso_fortran_env, only: output_unit
+    use hipfort, only: hipMemGetInfo,hipGetDevice
+    use mod_common_mpi, only: myid
+    character(len=*), intent(in) :: stage
+    integer(i8), intent(in) :: nelements
+    character(len=16) :: enabled
+    character(len=128) :: rocr_visible,hip_visible
+    integer :: status
+    integer(c_int) :: istat,device
+    integer(c_size_t) :: free_bytes,total_bytes
+    real(dp), parameter :: gib = 1024._dp**3
+    ! Opt-in diagnostics: each rank reports its own allocation and device mask.
+    call get_environment_variable('CANS_GPU_MEMORY_REPORT',enabled,status=status)
+    if(status /= 0) return
+    if(trim(enabled) /= '1') return
+    istat = hipMemGetInfo(free_bytes,total_bytes)
+    if(istat /= 0) then
+      write(output_unit,*) 'GPU memory query failed: rank=',myid,' status=',istat
+      flush(output_unit)
+      return
+    end if
+    istat = hipGetDevice(device)
+    if(istat /= 0) device = -1
+    rocr_visible = ''; hip_visible = ''
+    call get_environment_variable('ROCR_VISIBLE_DEVICES',rocr_visible)
+    call get_environment_variable('HIP_VISIBLE_DEVICES',hip_visible)
+    write(output_unit,'(a,i0,a,i0,3(a,f10.3),6a)') &
+      'GPU memory: rank=',myid,' device=',device, &
+      ' free_GiB=',real(free_bytes,dp)/gib,' total_GiB=',real(total_bytes,dp)/gib, &
+      ' request_GiB=',real(nelements,dp)*f_sizeof(1._rp)/gib, &
+      ' stage=',stage,' ROCR=',trim(rocr_visible),' HIP=',trim(hip_visible)
+    flush(output_unit)
+  end subroutine report_hip_memory
 #endif
-    use openacc
-    use mod_fft       , only: wsize_tmp
-    !
-    ! to be done after initializing all FFTs and allocating work
-    !
-    implicit none
-#if !defined(_USE_HIP)
-    integer    , intent(in) :: arrplan(:)
-#else
-    type(C_PTR), intent(in) :: arrplan(:)
-#endif
-#if defined(_USE_HIP) && !defined(_USE_DIEZDECOMP)
-    type(C_PTR), target, intent(in), optional :: istream
-#else
-    integer(acc_handle_kind), target, intent(in), optional :: istream
-#endif
-    integer :: istat,i
-    do i=1,size(arrplan)
-      !$acc host_data use_device(work)
-#if !defined(_USE_HIP)
-      istat = cufftSetWorkArea(arrplan(i),work(wsize_tmp + 1))
-#else
-      istat = cufftSetWorkArea(arrplan(i),c_loc(work(wsize_tmp + 1)))
-#endif
-#if !defined(_USE_DIEZDECOMP)
-      if(present(istream)) then
-        istat = cufftSetStream(arrplan(i),istream)
-      end if
-#endif
-      !$acc end host_data
-    end do
-  end subroutine set_cufft_wspace
   subroutine cudecomp_finalize
 #if !defined(_USE_DIEZDECOMP)
 #if defined(_USE_HIP)
@@ -179,6 +199,9 @@ contains
     !
     implicit none
     integer :: istat
+#if !defined(_USE_HIP)
+    if(is_xy_pipeline) call xy_pipeline_finalize
+#endif
     istat = cudecompGridDescDestroy(handle,gd_halo)
     istat = cudecompGridDescDestroy(handle,gd_poi)
     istat = cudecompGridDescDestroy(handle,gd_poi_io)

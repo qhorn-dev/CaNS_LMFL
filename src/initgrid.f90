@@ -11,6 +11,38 @@ module mod_initgrid
   private
   public initgrid,save_grid
   contains
+  subroutine read_zf_from_file(n,nh,lz,zf)
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    use, intrinsic :: iso_fortran_env, only: iostat_end
+    use mpi, only: MPI_COMM_WORLD,MPI_ABORT
+    integer, intent(in) :: n,nh
+    real(rp), intent(in) :: lz
+    real(rp), intent(inout) :: zf(1-nh:n+nh)
+    integer :: unit,ios,k,idx,ierr
+    real(rp) :: y,dyplus,tol
+    open(newunit=unit,file='zgrid.txt',status='old',action='read',iostat=ios)
+    if(ios /= 0) call invalid_grid('cannot open zgrid.txt')
+    do k=0,n
+      read(unit,*,iostat=ios) idx,y,dyplus
+      if(ios /= 0) call invalid_grid('need n+1 lines of (i,z,dy+)')
+      if(.not.ieee_is_finite(y)) call invalid_grid('non-finite coordinate')
+      zf(k) = y
+      if(k > 0) then
+        if(zf(k) <= zf(k-1)) call invalid_grid('coordinates must increase strictly')
+      end if
+    end do
+    read(unit,*,iostat=ios) idx,y,dyplus
+    if(ios /= iostat_end) call invalid_grid('need exactly n+1 coordinate lines')
+    close(unit)
+    tol = 100._rp*epsilon(1._rp)*max(1._rp,abs(lz))
+    if(abs(zf(0)) > tol.or.abs(zf(n)-lz) > tol) call invalid_grid('coordinates must span [0,lz]')
+  contains
+    subroutine invalid_grid(message)
+      character(len=*), intent(in) :: message
+      print*, 'ERROR: CUSTOM_FILE zgrid.txt: ',message
+      call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+    end subroutine invalid_grid
+  end subroutine read_zf_from_file
   subroutine initgrid(gtype,n,nh,gr,lz,dzc,dzf,zc,zf,is_periodic)
     !
     ! initializes the non-uniform grid along z, with `nh` ghost layers mirrored about
@@ -20,7 +52,7 @@ module mod_initgrid
     integer, parameter :: CLUSTER_TWO_END   = 1, &
                           CLUSTER_ONE_END   = 2, &
                           CLUSTER_ONE_END_R = 3, &
-                          CLUSTER_MIDDLE    = 4
+                          CLUSTER_MIDDLE    = 4, HYBRID = 5, CUSTOM_FILE = 6
     integer , intent(in ) :: gtype,n,nh
     real(rp), intent(in ) :: gr,lz
     real(rp), intent(out), dimension(1-nh:n+nh) :: dzc,dzf,zc,zf
@@ -28,35 +60,41 @@ module mod_initgrid
     real(rp) :: z0
     integer :: k
     procedure (), pointer :: gridpoint => null()
-    select case(gtype)
-    case(CLUSTER_TWO_END)
-      gridpoint => gridpoint_cluster_two_end
-    case(CLUSTER_ONE_END)
-      gridpoint => gridpoint_cluster_one_end
-    case(CLUSTER_ONE_END_R)
-      gridpoint => gridpoint_cluster_one_end_r
-    case(CLUSTER_MIDDLE)
-      gridpoint => gridpoint_cluster_middle
-    case default
-      gridpoint => gridpoint_cluster_two_end
-    end select
     !
     ! step 1) determine coordinates of cell faces zf
     !
     zf(0) = 0.
-    if(.not.is_gridpoint_natural_channel) then
-      do k=1,n
-        z0  = (k-0.)/(1.*n)
-        call gridpoint(gr,z0,zf(k))
-      end do
+    if (gtype == CUSTOM_FILE) then
+      call read_zf_from_file(n, nh, lz, zf)
     else
-      do k=1,n
-        call gridpoint_natural(k,n,zf(k))
-      end do
+      select case(gtype)
+      case(CLUSTER_TWO_END)
+        gridpoint => gridpoint_cluster_two_end
+      case(CLUSTER_ONE_END)
+        gridpoint => gridpoint_cluster_one_end
+      case(CLUSTER_ONE_END_R)
+        gridpoint => gridpoint_cluster_one_end_r
+      case(CLUSTER_MIDDLE)
+        gridpoint => gridpoint_cluster_middle
+      case(HYBRID)
+        gridpoint => gridpoint_hybrid
+      case default
+        gridpoint => gridpoint_cluster_two_end
+      end select
+      if(.not.is_gridpoint_natural_channel) then
+        do k=1,n
+          z0  = (k-0.)/(1.*n)
+          call gridpoint(gr,z0,zf(k))
+        end do
+      else
+        do k=1,n
+          call gridpoint_natural(k,n,zf(k))
+        end do
+      end if
+      zf(1:n) = zf(1:n)*lz
     end if
-    zf(1:n) = zf(1:n)*lz
     !
-    if(abs(gr) < epsilon(1._rp) .and. .not.is_gridpoint_natural_channel) then
+    if(gtype /= CUSTOM_FILE .and. abs(gr) < epsilon(1._rp) .and. .not.is_gridpoint_natural_channel) then
       !
       ! for uniform grids, set constant spacing to avoid round-off errors
       !
@@ -141,6 +179,33 @@ module mod_initgrid
       z = z0
     end if
   end subroutine gridpoint_cluster_one_end
+  !---------------- HYBRID ----------------
+  subroutine gridpoint_hybrid(alpha,z0,z)
+    !
+    ! constant grid size over obstacle height followed by two-side stretching of the grid
+    !
+    implicit none
+    real(rp), intent(in) :: alpha,z0
+    real(rp), intent(out) :: z
+    integer  :: n1, n2, n
+    real(rp) :: z1, z2, l0
+    n1 = 31   ! number of grid points in the constant grid size section
+    n2 = 161  ! number of grid points in the variable grid size section
+    n  = n1 + n2
+    l0 = 0.1/1.05 ! height of the obstacle normalized by the height of the domain
+    if(alpha > epsilon(0._rp)) then
+      z1 = z0*n/(1.*n1)*l0
+      if (z1 <= l0) then
+        z = z1
+      else
+        z2 = (z0*n - n1)/(1.*(n-n1))
+        z  = l0 + 0.5*(1.+tanh((z2-0.5)*alpha)/tanh(alpha/2.))*(1-l0)
+      end if
+    else
+      z = z0
+    end if
+  end subroutine gridpoint_hybrid
+  !-------------- END HYBRID --------------
   subroutine gridpoint_cluster_one_end_r(alpha,r0,r)
     !
     ! clustered at the upper side

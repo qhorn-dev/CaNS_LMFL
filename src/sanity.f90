@@ -179,11 +179,14 @@ module mod_sanity
     do ivel = 1,3
       do idir=1,3
         bc01v = cbcvel(0,idir,ivel)//cbcvel(1,idir,ivel)
+        !---------------- CUSTOM_BC ----------------
         passed_loc = passed_loc.and.( (bc01v == 'PP').or. &
                                       (bc01v == 'ND').or. &
                                       (bc01v == 'DN').or. &
                                       (bc01v == 'NN').or. &
-                                      (bc01v == 'DD') )
+                                      (bc01v == 'DD').or. &
+                                      (index('PNDABI',bc01v(1:1)) > 0 .and. index('PNDABI',bc01v(2:2)) > 0) )
+        !-------------- END CUSTOM_BC --------------
       end do
     end do
     if(myid == 0.and.(.not.passed_loc)) print*, 'ERROR: velocity BCs not valid.'
@@ -221,6 +224,7 @@ module mod_sanity
       ivel = idir
       bc01v = cbcvel(0,idir,ivel)//cbcvel(1,idir,ivel)
       bc01p = cbcpre(0,idir)//cbcpre(1,idir)
+      if(index(bc01v,'A') > 0 .or. index(bc01v,'B') > 0 .or. index(bc01v,'I') > 0) cycle
       passed_loc = passed_loc.and.( (bc01v == 'PP'.and.bc01p == 'PP').or. &
                                     (bc01v == 'ND'.and.bc01p == 'DN').or. &
                                     (bc01v == 'DN'.and.bc01p == 'ND').or. &
@@ -229,6 +233,23 @@ module mod_sanity
     end do
     if(myid == 0.and.(.not.passed_loc)) print*, 'ERROR: velocity and pressure BCs not compatible.'
     passed = passed.and.passed_loc
+    !---------------- CUSTOM_BC ----------------
+    if(is_impdiff) then
+      passed_loc = .true.
+      do ivel = 1,3
+        do idir=1,3
+          bc01v = cbcvel(0,idir,ivel)//cbcvel(1,idir,ivel)
+          if(index(bc01v,'A') > 0 .or. index(bc01v,'B') > 0 .or. index(bc01v,'I') > 0) then
+            passed_loc = .false.
+          end if
+        end do
+      end do
+      if(myid == 0.and.(.not.passed_loc)) then
+        print*, 'WARNING: custom BCs (A/B/I) used with implicit diffusion.'
+        print*, '         The Helmholtz solve will use a mapped BC (see `main.f90`).'
+      end if
+    end if
+    !-------------- END CUSTOM_BC --------------
     !
     passed_loc = .true.
     do idir=1,2

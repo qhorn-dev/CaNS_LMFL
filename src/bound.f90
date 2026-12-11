@@ -7,14 +7,122 @@
 module mod_bound
   use mpi
   use mod_common_mpi, only: ierr,halo,myid
-  use mod_param     , only: ipencil_axis
+  use mod_param     , only: ipencil_axis,datadir
+  use mod_inlet_replay, only: replay_apply
   use mod_types
   implicit none
   private
   integer, parameter :: HALO_LOWER = -1, HALO_NONE = 0, HALO_UPPER = 1
   public boundp,bounduvw,updt_rhs_b,set_bc,bc_dist
+  public init_advective_outflow
+  real(rp), allocatable :: u_adv(:)
   contains
-  subroutine bounduvw(cbc,n,nh,nh_g,bc,nb,is_bound,dl,dzc,dzf,u,v,w,keep_norm_values,halos_norm,halos_tang)
+  subroutine blasius_profile_boundary(n,nh,nh_g,dl,visc,p,lo,zc)
+    implicit none
+    integer, intent(in) :: n,lo,nh,nh_g
+    real(rp), intent(inout), dimension(1-nh:,1-nh:,1-nh:) :: p
+    real(rp), intent(in), dimension(1-nh_g:) :: zc
+    real(rp), intent(in) :: visc
+    real(rp), intent(in) :: dl
+    integer :: k
+    real(rp) :: z, eta, cal_temp
+    real(rp), parameter :: x0 = 43.3_RP
+    !$acc parallel loop default(present)
+    do k=1,n
+      z = zc(k)
+      eta = z*sqrt(1._RP/(visc*x0))
+      cal_temp = 1._RP   &
+                -1.4564_RP*exp(-1._RP*eta)  &
+                + 1.2956_RP*exp(-1._RP*eta)*(1._RP-eta) &
+                -0.8392_RP*exp(-2._RP*eta)
+      p(0,:,k)= cal_temp
+    end do
+  end subroutine blasius_profile_boundary
+  subroutine init_advective_outflow(ng3)
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    integer, intent(in) :: ng3
+    integer :: iunit, ios, k
+    real(rp) :: extra
+    if (allocated(u_adv)) return
+    allocate(u_adv(ng3))
+    if (myid == 0) then
+      open(newunit=iunit,file=trim(datadir)//'u_adv',status='old',action='read',iostat=ios)
+      if (ios /= 0) then
+        print*, 'ERROR: cannot open ',trim(datadir)//'u_adv'
+        call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+      end if
+      do k = 1, ng3
+        read(iunit,*,iostat=ios) u_adv(k)
+        if (ios /= 0) then
+          print*, 'ERROR: u_adv requires one velocity per z; invalid/missing value at z = ',k
+          call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+        end if
+        if (.not.ieee_is_finite(u_adv(k))) then
+          print*, 'ERROR: non-finite velocity in u_adv at z = ',k
+          call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+        end if
+      end do
+      read(iunit,*,iostat=ios) extra
+      if (ios >= 0) then
+        print*, 'ERROR: u_adv must contain exactly ',ng3,' values.'
+        call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+      end if
+      close(iunit)
+    end if
+    call MPI_BCAST(u_adv,ng3,MPI_REAL_RP,0,MPI_COMM_WORLD,ierr)
+    !$acc enter data copyin(u_adv)
+  end subroutine init_advective_outflow
+  subroutine advective_outflow(n,nh,ng,lo,is_bound,istep,rkpar,dt,dl,u)
+    implicit none
+    integer,  intent(in), dimension(3)        :: n, ng, lo
+    integer, intent(in) :: nh
+    logical , intent(in), dimension(0:1,3  )  :: is_bound
+    integer,  intent(in)                      :: istep
+    real(rp), intent(in),    dimension(2)     :: rkpar
+    real(rp), intent(in)                      :: dt
+    real(rp), intent(in), dimension(3)        :: dl
+    real(rp), intent(inout), dimension(1-nh:,1-nh:,1-nh:) :: u
+    integer :: j,k,kg
+    real(rp) :: factor1,factor2,invdl1
+    real(rp), allocatable, save :: dadvtrk(:,:), dadvtrko(:,:)
+    logical, save :: is_first = .true.
+    factor1 = rkpar(1)*dt
+    factor2 = rkpar(2)*dt
+    invdl1  = 1._rp/dl(1)
+    if (is_first) then
+      allocate(dadvtrk(n(2),n(3)), dadvtrko(n(2),n(3)))
+      dadvtrk  = 0._rp
+      dadvtrko = 0._rp
+      !$acc enter data copyin(dadvtrk,dadvtrko)
+      is_first = .false.
+    end if
+    if (is_bound(1,1)) then
+      !$acc parallel loop collapse(2) present(u,u_adv,dadvtrk) default(present) private(kg)
+      do k=1,n(3)
+        do j=1,n(2)
+          kg = lo(3) - 1 + k
+          dadvtrk(j,k) = - u_adv(kg) * ( u(n(1),j,k) - u(n(1)-1,j,k) ) * invdl1
+        end do
+      end do
+      !$acc end parallel loop
+      !$acc parallel loop collapse(2) present(u,dadvtrk,dadvtrko) default(present)
+      do k=1,n(3)
+        do j=1,n(2)
+          u(n(1),  j,k) = u(n(1),  j,k) + factor1*dadvtrk(j,k) + factor2*dadvtrko(j,k)
+        end do
+      end do
+      !$acc end parallel loop
+      !$acc parallel loop collapse(2) present(dadvtrk,dadvtrko) default(present)
+      do k=1,n(3)
+        do j=1,n(2)
+          dadvtrko(j,k) = dadvtrk(j,k)
+        end do
+      end do
+      !$acc end parallel loop
+    end if
+  end subroutine advective_outflow
+  subroutine bounduvw(cbc,n,nh,nh_g,bc,nb,is_bound,dl,dzc,dzf,u,v,w,keep_norm_values,halos_norm,halos_tang, &
+                      istep,rkpar,dt,visc,lo,ng,zc)
     !
     ! imposes velocity boundary conditions
     !
@@ -30,10 +138,17 @@ module mod_bound
     real(rp), intent(inout), dimension(1-nh:,1-nh:,1-nh:) :: u,v,w
     logical , intent(in), optional :: keep_norm_values
     integer , intent(in), optional :: halos_norm,halos_tang
+    !---------------- INLET_PLAN ----------------
+    integer , intent(in), optional :: istep
+    real(rp), intent(in), optional, dimension(2) :: rkpar
+    real(rp), intent(in), optional :: dt, visc
+    integer , intent(in), optional, dimension(3) :: lo, ng
+    real(rp), intent(in), optional, dimension(1-nh_g:) :: zc
+    !-------------- END INLET_PLAN --------------
     logical, dimension(0:1,3) :: apply_norm_bc
     logical, dimension(0:1) :: updt_norm
     logical :: keep_norm,updt_tang
-    integer :: idir,ib
+    integer :: idir,ib,j,k,ih
     real(rp), allocatable, dimension(:,:,:), save :: drc,drf
     !
     ! mirror distances of the centered (drc) and non-centered (drf) components, computed once
@@ -76,10 +191,8 @@ module mod_bound
         updt_tang = .false.
       end select
     end if
-    !
-    ! the lower boundary value of the normal component is a halo cell: when the normal values are kept
-    ! (e.g., on restart, as a checkpoint does not hold it), a Dirichlet value is still set with the lower halos
-    !
+    ! The lower normal face is outside the checkpoint. Rebuild prescribed
+    ! values when updating the lower halos, including at the inlet on restart.
     do idir = 1,3
       apply_norm_bc(0,idir) = .not.keep_norm .or. &
                               ((cbc(0,idir,idir)//cbc(1,idir,idir) == 'PP'.or.cbc(0,idir,idir) == 'D').and.updt_norm(0))
@@ -87,6 +200,9 @@ module mod_bound
                               (cbc(0,idir,idir)//cbc(1,idir,idir) == 'PP'.and.updt_norm(1))
     end do
     !
+    if(is_bound(0,1).and.cbc(0,1,1)=='I') then
+      call replay_apply(u(0:,0:,0:),v(0:,0:,0:),w(0:,0:,0:),apply_norm_bc(0,1).or.updt_norm(0))
+    end if
 #if !defined(_OPENACC)
     call updthalo(nh,halo(1,nh),nb(:,1),1,u,halos_norm)
     call updthalo(nh,halo(1,nh),nb(:,1),1,v,halos_tang)
@@ -114,14 +230,47 @@ module mod_bound
 #endif
     !
     if(is_bound(0,1)) then
-      if(apply_norm_bc(0,1)) call set_bc(cbc(0,1,1),0,1,nh,.false.,bc(0,1,1),drf(:,0,1),u)
-                             call set_bc(cbc(0,1,2),0,1,nh,.true. ,bc(0,1,2),drc(:,0,1),v)
-                             call set_bc(cbc(0,1,3),0,1,nh,.true. ,bc(0,1,3),drc(:,0,1),w)
+      select case(cbc(0,1,1))
+      case('B')
+        if(apply_norm_bc(0,1)) then
+          if(.not.(present(zc).and.present(visc))) error stop 'BLASIUS BC requires zc and visc'
+          call blasius_profile_boundary(n(3),nh,nh_g,dl(3),visc,u,0,zc)
+        end if
+      case('I')
+        ! Replay imposed before the Y/Z halo exchanges.
+      case default
+        if(apply_norm_bc(0,1)) call set_bc(cbc(0,1,1),0,1,nh,.false.,bc(0,1,1),drf(:,0,1),u)
+      end select
+      if(cbc(0,1,1)/='I') then
+        call set_bc(cbc(0,1,2),0,1,nh,.true.,bc(0,1,2),drc(:,0,1),v)
+        call set_bc(cbc(0,1,3),0,1,nh,.true.,bc(0,1,3),drc(:,0,1),w)
+      end if
     end if
     if(is_bound(1,1)) then
-      if(apply_norm_bc(1,1)) call set_bc(cbc(1,1,1),1,1,nh,.false.,bc(1,1,1),drf(:,1,1),u)
-                             call set_bc(cbc(1,1,2),1,1,nh,.true. ,bc(1,1,2),drc(:,1,1),v)
-                             call set_bc(cbc(1,1,3),1,1,nh,.true. ,bc(1,1,3),drc(:,1,1),w)
+      if(cbc(1,1,1)=='A') then
+        if(apply_norm_bc(1,1)) then
+          if(.not.(present(istep).and.present(rkpar).and.present(dt).and.present(lo).and.present(ng))) &
+            error stop 'OUTFLOW_ADV BC requires istep,rkpar,dt,lo,ng'
+          call advective_outflow(n,nh,ng,lo,is_bound,istep,rkpar,dt,dl,u)
+        end if
+        ! The stored face is projected, but the exterior halo is not
+        ! checkpointed. Reconstruct it from that face after projection and
+        ! on restart, without taking another advective step.
+        if(apply_norm_bc(1,1).or.updt_norm(1)) then
+          !$acc parallel loop collapse(3) default(present) async(1)
+          do k=1,n(3)
+            do j=1,n(2)
+              do ih=1,nh
+                u(n(1)+ih,j,k) = u(n(1),j,k)
+              end do
+            end do
+          end do
+        end if
+      else
+        if(apply_norm_bc(1,1)) call set_bc(cbc(1,1,1),1,1,nh,.false.,bc(1,1,1),drf(:,1,1),u)
+      end if
+      call set_bc(cbc(1,1,2),1,1,nh,.true.,bc(1,1,2),drc(:,1,1),v)
+      call set_bc(cbc(1,1,3),1,1,nh,.true.,bc(1,1,3),drc(:,1,1),w)
     end if
     if(is_bound(0,2)) then
                              call set_bc(cbc(0,2,1),0,2,nh,.true. ,bc(0,2,1),drc(:,0,2),u)

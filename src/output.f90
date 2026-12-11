@@ -13,6 +13,10 @@ module mod_output
   use mod_posix     , only: link_file,rename_file,remove_file
   implicit none
   private
+  public write_visu_3d_crop
+  interface write_visu_3d_crop
+    module procedure write_visu_3d
+  end interface write_visu_3d_crop
   public is_output_due, &
          out0d,gen_alias,out1d,out1d_chan,out2d,out3d,write_log_output,write_visu_2d,write_visu_3d,write_visu_subset
   character(len=*), parameter :: fmt_dp = '(*(es24.16e3,1x))', &
@@ -89,11 +93,16 @@ module mod_output
     ! file `fname` (relative to `datadir`), created with a temporary name and then renamed,
     ! which replaces an existing alias atomically; it is called by task `myid`
     !
+    use mod_utils, only: copy_file
     integer, intent(in) :: myid
     character(len=*), intent(in) :: datadir,fname,fname_alias
     character(len=:), allocatable :: flink,ftmp
     integer :: istat
     if(myid /= 0) return
+    if(trim(fname_alias)=='trip_save.dat') then
+      call copy_file(trim(datadir)//trim(fname),trim(datadir)//trim(fname_alias))
+      return
+    end if
     flink = trim(datadir)//trim(fname_alias)
     ftmp  = flink//'.tmp'
     istat = remove_file(ftmp) ! possible leftover of an interrupted call

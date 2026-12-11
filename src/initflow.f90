@@ -6,13 +6,27 @@
 ! -
 module mod_initflow
   use mpi
+  use iso_fortran_env, only: real32
   use mod_common_mpi, only: ierr,myid
   use mod_param     , only: pi
   use mod_types
   implicit none
   private
-  public initflow,initscal,add_noise
+  !---------------- INLET_PLAN ----------------
+  real(real32) ,allocatable :: u2d_init(:,:),v2d_init(:,:),w2d_init(:,:)
+  public initflow,initscal,add_noise,inflow_register_initflow
+  !-------------- END INLET_PLAN --------------
   contains
+  subroutine inflow_register_initflow(u2d_read, v2d_read, w2d_read)
+    real(real32), intent(in) :: u2d_read(:,:), v2d_read(:,:), w2d_read(:,:)
+    integer :: ny, nz
+    ny = size(u2d_read,1); nz = size(u2d_read,2)
+    if(allocated(u2d_init)) deallocate(u2d_init,v2d_init,w2d_init)
+    allocate(u2d_init(ny,nz), v2d_init(ny,nz), w2d_init(ny,nz))
+    u2d_init = u2d_read(:,:)
+    v2d_init = v2d_read(:,:)
+    w2d_init = w2d_read(:,:)
+  end subroutine inflow_register_initflow
   subroutine initflow(inivel,cbcvel,bcvel,ng,lo,nh_v,nh_p,nh_g,l,dl,zc,zf,dzc,dzf,visc, &
                       is_forced,velf,bforce,is_wallturb,u,v,w,p)
     !
@@ -40,6 +54,8 @@ module mod_initflow
     real(rp) :: xc,yc,zcc,xf,yf,zff
     real(rp) :: uref,lref,lprof
     real(rp) :: ubulk,reb,retau
+    real(rp) :: eta,x,z
+    real(rp), parameter :: x0 = 43.3_rp
     real(rp), dimension(3) :: xyz_c,xyz_f,vel
     integer, dimension(3) :: n,ii
     !
@@ -117,6 +133,36 @@ module mod_initflow
       u1d_n(:) = 0.
     case('uni')
       u1d_n(:) = uref
+    !---------------- BLASIUS ----------------
+    case('bla')
+      do i = 1, n(1)
+        x = real(i + lo(1) - 1, rp)*dl(1)
+        do k = 1, n(3)
+          z = zc(k)
+          eta = z*sqrt(uref/(visc*(x+x0)))
+          u(i,:,k) = 1._RP - 1.4564_RP*exp(-1._RP*eta) + 1.2956_RP*exp(-1._RP*eta)*(1._RP-eta) - 0.8392_RP*exp(-2._RP*eta)
+          v(i,:,k) = 0._RP
+          w(i,:,k) = 0._RP
+          p(i,:,k) = 0._RP
+        end do
+      end do
+      return
+    !-------------- END BLASIUS --------------
+    !---------------- INLET_PLAN ----------------
+    case('inl')
+      if(.not.allocated(u2d_init)) then
+        if(myid == 0) print*, 'ERROR: inivel=inl requires inflow_register_initflow() before initflow.'
+        call MPI_FINALIZE(ierr)
+        error stop
+      end if
+      do i = 1, n(1)
+        u(i,1:n(2),1:n(3)) = real(u2d_init(1:n(2),1:n(3)), rp)
+        v(i,1:n(2),1:n(3)) = real(v2d_init(1:n(2),1:n(3)), rp)
+        w(i,1:n(2),1:n(3)) = real(w2d_init(1:n(2),1:n(3)), rp)
+        p(i,1:n(2),1:n(3)) = 0._rp
+      end do
+      return
+    !-------------- END INLET_PLAN --------------
     case('log','hcl')
       reb = ubulk*lprof/visc
       call log_profile(n(idir_n),rn/lprof,reb,u1d_n)

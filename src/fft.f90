@@ -10,6 +10,9 @@ module mod_fft
   use mod_fftw_param
   use mod_types
 #if defined(_OPENACC)
+  use mod_profile, only: profile_start,profile_stop,prof_fft
+#endif
+#if defined(_OPENACC)
   use mod_utils     , only: f_sizeof
 #endif
   !$ use omp_lib
@@ -20,7 +23,7 @@ module mod_fft
   integer :: nplans = 0
 #endif
 #if defined(_OPENACC)
-  public fft_gpu,fft_gpu_layout
+  public fft_gpu,fft_gpu_layout,fftini_axis,set_cufft_wspace,copy
   integer(i8), public :: wsize_fft = 0,wsize_tmp = 0
   real(rp), allocatable, target :: sincos_theta_x(:,:,:),sincos_theta_y(:,:,:)
   integer :: n_sincos_theta_x(0:3),n_sincos_theta_y(0:3)
@@ -485,6 +488,46 @@ module mod_fft
     error stop 'ERROR: sincos arrays were not computed for this transform length.'
   end subroutine get_sincos_theta
   !
+  subroutine set_cufft_wspace(arrplan,istream)
+#if !defined(_USE_HIP)
+    use cufft
+#else
+    use, intrinsic :: iso_c_binding, only: C_PTR,c_loc
+    use hipfort_hipfft, only: cufftSetWorkArea => hipfftSetWorkArea_, &
+                              cufftSetStream   => hipfftSetStream_
+#endif
+    use openacc
+    use mod_common_cudecomp, only: work
+    !
+    ! to be done after initializing all FFTs and allocating work
+    !
+    implicit none
+#if !defined(_USE_HIP)
+    integer    , intent(in) :: arrplan(:)
+#else
+    type(C_PTR), intent(in) :: arrplan(:)
+#endif
+#if defined(_USE_HIP) && !defined(_USE_DIEZDECOMP)
+    type(C_PTR), target, intent(in), optional :: istream
+#else
+    integer(acc_handle_kind), target, intent(in), optional :: istream
+#endif
+    integer :: istat,i
+    do i=1,size(arrplan)
+      !$acc host_data use_device(work)
+#if !defined(_USE_HIP)
+      istat = cufftSetWorkArea(arrplan(i),work(wsize_tmp + 1))
+#else
+      istat = cufftSetWorkArea(arrplan(i),c_loc(work(wsize_tmp + 1)))
+#endif
+#if !defined(_USE_DIEZDECOMP)
+      if(present(istream)) then
+        istat = cufftSetStream(arrplan(i),istream)
+      end if
+#endif
+      !$acc end host_data
+    end do
+  end subroutine set_cufft_wspace
   subroutine fftf_gpu(plan,arr)
     implicit none
 #if !defined(_USE_HIP)
@@ -553,6 +596,7 @@ module mod_fft
     real(rp), intent(inout), target, dimension(:,:,:) :: arr
     real(rp), intent(inout), target, dimension(:,:,:) :: arr_tmp
     !
+    call profile_start(prof_fft)
     if(cbc /= 'PP') then
       call signal_processing(0,f_or_b,cbc,c_or_f,nn,n,1,arr,arr_tmp)
       select case(f_or_b)
@@ -572,6 +616,7 @@ module mod_fft
       end select
       call signal_processing(1,f_or_b,cbc,c_or_f,nn,n,1,arr)
     end if
+    call profile_stop(prof_fft)
   end subroutine fft_gpu
   !
   subroutine prep_dsti(f_or_b,nn,n,arr,arr_out)

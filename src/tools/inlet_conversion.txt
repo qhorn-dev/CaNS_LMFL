@@ -1,0 +1,83 @@
+Conversion des inlets binaires CaNS vers NetCDF
+=============================================
+
+Dépendances (sur la machine qui effectue la conversion) :
+
+  python3 -m pip install numpy netCDF4
+
+Exemple depuis la racine GIT_CANS :
+
+  python3 src_final/tools/binary_inlets_to_netcdf.py cans-6130554.out \
+      --input-dir /chemin/vers/les/binaires \
+      --output-dir /chemin/vers/inlets_netcdf \
+      --first 340001 --last 348000 --ix0 15831 \
+      --variables u v w
+
+Ajouter --dry-run pour vérifier l'en-tête et la taille des binaires, la
+continuité de la plage et la présence de tous les temps avant de convertir.
+Cette option ne lit pas les valeurs des champs et ne crée aucun fichier.
+
+--first et --last sont des itérations inclusives, et peuvent tomber au milieu
+d'un fichier. Le script sélectionne automatiquement tous les fichiers utiles.
+Il refuse une plage incomplète, des chevauchements ou des dimensions différentes.
+--ix0 est facultatif si un seul plan est présent dans la plage demandée.
+
+Sans --variables, les cinq champs enregistrés sont convertis : u, um, v, w, p.
+um désigne u(ix0-1,j,k), alors que u désigne u(ix0,j,k). La relecture actuelle
+utilise seulement u, v, w ; les fichiers um et p sont ignorés par le lecteur.
+
+Une sortie par variable regroupe toute la plage choisie, par exemple :
+
+  inlet_u_it340001_348000_15831.nc
+  inlet_v_it340001_348000_15831.nc
+  inlet_w_it340001_348000_15831.nc
+
+Chaque fichier contient :
+  - time(time), float64 : temps exacts des lignes « Time step # ... Time = ... » ;
+  - iteration(time), int64 : itérations correspondantes ;
+  - u/v/w/um/p(time,y,z), float32 : valeurs enregistrées, sans interpolation ;
+  - y(y), z(z), int32 : indices Fortran à partir de 1, pas des positions physiques.
+
+Les dimensions et l'ordre des champs viennent du format CANSINL2 de plan.f90,
+et ne nécessitent pas input.nml. Les deux ordres d'octets sont reconnus.
+Les anciennes variantes binaires sans cet en-tête ne sont pas prises en charge.
+
+Les temps absolus du calcul source restent inchangés. Pour une relecture qui
+commence à t=0, prendre la première valeur « Temps » affichée par le script
+comme inlet_time_offset. Par exemple pour la plage débutant à 340001 dans le
+journal cans-6130554.out fourni ici :
+
+  &inlet_replay
+    is_inlet_replay = T
+    inlet_directory = '/chemin/vers/inlets_netcdf'
+    inlet_time_offset = 16495.689752842511
+  /
+
+Le lecteur utilise temps_source = temps_simulation + inlet_time_offset.
+Si la relecture commence à un temps T différent de zéro, utiliser le décalage
+temps_source_initial - T. La relecture doit rester dans la plage temporelle
+disponible et utiliser les mêmes dimensions Y/Z et le même maillage transverse.
+
+Les données sont copiées par blocs : --memory-mb 64 par défaut réserve environ
+64 Mio pour les tableaux Python de conversion ; Python et NetCDF/HDF5 ajoutent
+leurs propres allocations. Les NetCDF ne sont pas compressés, pour limiter le
+coût CPU. Le script affiche le volume approximatif avant de commencer.
+
+Aucune sortie existante n'est écrasée. Les fichiers sont préparés dans un
+sous-répertoire temporaire puis publiés après la conversion complète. Une
+erreur ou Ctrl-C nettoie les sorties temporaires de cette exécution. Un arrêt
+brutal du processus ou de la machine peut laisser ce sous-répertoire caché.
+
+Ne pas mélanger, dans un même dossier de relecture, plusieurs conversions dont
+les plages temporelles se recouvrent : le lecteur refuse ces chevauchements.
+
+Vérifications automatiques :
+
+  python3 src/tests/check_inlet_conversion.py
+
+Test complet avec le writer MPI et le lecteur NetCDF Fortran du solveur
+(nécessite mpifort, mpiexec, cc et nf-config) :
+
+  python3 src/tests/check_inlet_conversion_mpi.py
+
+Une copie autonome du script et de ses tests se trouve aussi sous src_ibm/.

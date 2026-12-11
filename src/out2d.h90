@@ -33,12 +33,15 @@
   call write_visu_2d(datadir,'vex_slice_fld_'//fldnum//trim(io_ext),'log_visu_2d_slice_1.out','Velocity_X', &
                      ng,[nh_v,nh_v,nh_v],nh_g,lo,hi,2,max(1,ng(2)/2),time,istep, &
                      u,xc_g,yc_g,zc_g,.true.)
+  if(is_full_output) then
   call write_visu_2d(datadir,'vey_slice_fld_'//fldnum//trim(io_ext),'log_visu_2d_slice_1.out','Velocity_Y', &
                      ng,[nh_v,nh_v,nh_v],nh_g,lo,hi,2,max(1,ng(2)/2),time,istep, &
                      v,xc_g,yc_g,zc_g,.true.)
+  end if
   call write_visu_2d(datadir,'vez_slice_fld_'//fldnum//trim(io_ext),'log_visu_2d_slice_1.out','Velocity_Z', &
                      ng,[nh_v,nh_v,nh_v],nh_g,lo,hi,2,max(1,ng(2)/2),time,istep, &
                      w,xc_g,yc_g,zc_g,.true.)
+  if(is_full_output) then
   call write_visu_2d(datadir,'pre_slice_fld_'//fldnum//trim(io_ext),'log_visu_2d_slice_1.out','Pressure_P', &
                      ng,[nh_p,nh_p,nh_p],nh_g,lo,hi,2,max(1,ng(2)/2),time,istep, &
                      p,xc_g,yc_g,zc_g,.true.)
@@ -48,3 +51,4 @@
                        ng,[nh_s,nh_s,nh_s],nh_g,lo,hi,2,max(1,ng(2)/2),time,istep, &
                        scalars(iscal)%val,xc_g,yc_g,zc_g,.true.)
   end do
+  end if

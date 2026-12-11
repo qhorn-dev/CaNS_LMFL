@@ -1,0 +1,4 @@
+! Cropped streamwise velocity; the subset engine selects the contributing ranks.
+call write_visu_3d_crop(datadir,'vex_fld_crop_'//fldnum//trim(io_ext),'log_visu_3d_crop.out','Velocity_X', &
+                   ng,[nh_v,nh_v,nh_v],nh_g,lo,hi,[imin,jmin,kmin],[imax,jmax,kmax],[1,1,1], &
+                   time,istep,u,xf_g,yc_g,zc_g)
