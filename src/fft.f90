@@ -23,7 +23,7 @@ module mod_fft
   integer :: nplans = 0
 #endif
 #if defined(_OPENACC)
-  public fft_gpu,fft_gpu_layout,fftini_axis,set_cufft_wspace,copy
+  public fft_gpu,fft_gpu_layout,fftini_axis,set_cufft_wspace
   integer(i8), public :: wsize_fft = 0,wsize_tmp = 0
   real(rp), allocatable, target :: sincos_theta_x(:,:,:),sincos_theta_y(:,:,:)
   integer :: n_sincos_theta_x(0:3),n_sincos_theta_y(0:3)

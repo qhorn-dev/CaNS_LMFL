@@ -9,7 +9,7 @@ module mod_xy_pipeline
   !@cuf use cudafor
   use mod_common_cudecomp, only: handle,gd_poi,ap_x_poi,ap_y_poi,work, &
                                  cudecomp_real_rp,istream_acc_queue_1,cudecomp_is_t_in_place
-  use mod_fft           , only: fftini_axis,fftend,set_cufft_wspace,fft_gpu,fft_gpu_layout,copy
+  use mod_fft           , only: fftini_axis,fftend,set_cufft_wspace,fft_gpu,fft_gpu_layout
   use mod_utils         , only: f_sizeof
   implicit none
   private
@@ -225,8 +225,7 @@ contains
       implicit none
       integer, intent(in) :: c,axis
       real(rp), pointer, contiguous :: parent(:,:,:),chunk(:,:,:)
-      real(rp), pointer :: section(:,:,:)
-      integer :: ns(3),lo(3),hi(3),idir,plan,nfft,nwork(3)
+      integer :: ns(3),offset(3),idir,plan,nfft,nwork(3)
       real(rp), pointer, contiguous :: fft_tmp(:,:,:)
       logical :: is_staged
 
@@ -248,21 +247,43 @@ contains
       end if
 
       if(is_staged) then
-        lo = 1
-        hi = shape(parent)
-        lo(zpos(axis)) = first(c)
-        hi(zpos(axis)) = first(c) + width(c) - 1
-        section => parent(lo(1):hi(1),lo(2):hi(2),lo(3):hi(3))
-        if(axis == producer) call copy(section,chunk)
+        offset = 0
+        offset(zpos(axis)) = first(c)-1
+        if(axis == producer) call copy_staged_chunk(parent,chunk,offset,.true.)
       end if
 
       call fft_gpu_layout(ng(axis),ns,bc(0,axis)//bc(1,axis),c_or_f(axis),nfft,nwork)
       fft_tmp(1:nwork(1),1:nwork(2),1:nwork(3)) => work(1:product(int(nwork,i8)))
       call fft_gpu(direction,bc(0,axis)//bc(1,axis),c_or_f(axis),ng(axis),ns,plan,chunk,fft_tmp)
-      if(is_staged .and. axis == consumer) call copy(chunk,section)
+      if(is_staged .and. axis == consumer) call copy_staged_chunk(parent,chunk,offset,.false.)
     end subroutine transform_chunk
 
   end subroutine xy_pipeline
+
+  subroutine copy_staged_chunk(parent,chunk,offset,is_pack)
+    real(rp), contiguous, intent(inout) :: parent(:,:,:),chunk(:,:,:)
+    integer, intent(in) :: offset(3)
+    logical, intent(in) :: is_pack
+    integer :: i,j,k,di,dj,dk
+
+    ! Use the mapped parent and explicit indices even when the slice is
+    ! strided. Pack/unpack on the same queue as the neighboring FFT.
+    di = offset(1)
+    dj = offset(2)
+    dk = offset(3)
+    !$acc parallel loop collapse(3) default(present) async(1)
+    do k=1,size(chunk,3)
+      do j=1,size(chunk,2)
+        do i=1,size(chunk,1)
+          if(is_pack) then
+            chunk(i,j,k) = parent(i+di,j+dj,k+dk)
+          else
+            parent(i+di,j+dj,k+dk) = chunk(i,j,k)
+          end if
+        end do
+      end do
+    end do
+  end subroutine copy_staged_chunk
 
   subroutine xy_pipeline_finalize
     implicit none
